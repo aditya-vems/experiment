@@ -64,8 +64,22 @@ regenerated deterministically by `prepare.py`. Secrets live in
   | node_bypass | 0.136 |
   | camouflage | 0.194 |
 
-- A v1 smoke test of the baseline was run before handoff; see
-  `smoke_v1.txt`. Fix anything it shows.
+- The v1 smoke test of the baseline ran end to end in 273 s. Results are in
+  `docs/smoke_v1_baseline.json`:
+  - clean PR-AUC 0.079 (pattern-cluster CI 0.066–0.094), ECE 0.35
+  - robust 0.070, worst attack 0.044 (mule_insert)
+  - ATEX-CF misclassification 0.375, size 1.83, plausibility 0.81, null flip
+    rate 0.0
+  - scalability: time exponent 1.04, memory exponent 0.96
+  - combined 0.072
+  - determinism and collateral checks clean
+- Two issues for review round 2:
+  1. The clean-PR-AUC gate (0.15) is stricter than intended and gates even the
+     baseline. It should only block near-chance models; consider about 2× the
+     base rate (about 0.06).
+  2. Baseline calibration is poor (it flags 4387 test edges). Flips may then
+     be "threshold crossings" with tiny fidelity. Check that the explanation
+     score handles this sensibly.
 - **No evolution has run yet.** The owner's rule: evolution starts only after
   a fresh round of independent reviewers fails to break harness v1.
 
