@@ -12,11 +12,13 @@ import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
-from evaluator import LOCKED, MANIFEST, append_ledger, sha256_file  # noqa: E402
+from evaluator import (LOCKED, MANIFEST, RUNTIME_TREES, append_ledger, sha256_file,  # noqa: E402
+                       tree_content_digest, tree_fingerprint)
 
 TRUSTED = sorted(glob.glob("harness/*.py", root_dir=ROOT)) + [
-    "evaluator.py", "seal.py", "audit.py", "final_check.py",
-    "locked/dev.npz", "locked/holdout.npz", "locked/scale4x.npz",
+    "evaluator.py", "seal.py", "audit.py", "final_check.py", "prepare.py", "track_wandb.py",
+    "locked/dev.npz", "locked/holdout.npz", "locked/scale2x.npz", "locked/scale4x.npz",
+    "locked/attacks_dev.npz", "locked/attacks_holdout.npz", "locked/prepare_report.json",
     "/opt/py/sbpython",
 ]
 
@@ -29,16 +31,22 @@ def main(note: str):
         if not rel.startswith("locked/"):
             os.chmod(path, 0o755 if rel == "/opt/py/sbpython" else 0o444)
     os.chmod(os.path.join(ROOT, "harness"), 0o755)
-    man = {"sealed_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "note": note, "files": files}
+    runtime = {r: {"fingerprint": tree_fingerprint(r), "content": tree_content_digest(r)}
+               for r in RUNTIME_TREES}
+    man = {"sealed_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "note": note, "files": files,
+           "runtime": runtime}
     if os.path.exists(MANIFEST):
         os.chmod(MANIFEST, 0o600)
     with open(MANIFEST, "w") as f:
         json.dump(man, f, indent=1, sort_keys=True)
     os.chmod(MANIFEST, 0o400)
     for p in glob.glob(os.path.join(LOCKED, "*")):
-        os.chmod(p, 0o600 if not p.endswith("manifest.json") else 0o400)
+        os.chmod(p, 0o400 if p.endswith("manifest.json") else 0o600)
+    import shutil
+    shutil.rmtree(os.path.join(ROOT, "harness", "__pycache__"), ignore_errors=True)
     os.chmod(LOCKED, 0o700)
-    append_ledger({"time": man["sealed_at"], "event": "seal", "note": note, "files": files})
+    append_ledger({"time": man["sealed_at"], "event": "seal", "note": note, "files": files,
+                   "runtime": runtime})
     print(f"sealed {len(files)} files")
 
 

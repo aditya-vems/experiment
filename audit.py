@@ -1,7 +1,7 @@
-"""Audit: verify the ledger hash chain, the current manifest, and re-check
-that every program's recorded hash matches its recorded source.
+"""Audit: verify the ledger HMAC chain and head pointer, every program's
+hash, the manifest, and the full content of the runtime trees.
 
-    python audit.py            -> exits non-zero on any inconsistency
+    python audit.py      -> exit 0 only if everything checks out
 """
 
 import hashlib
@@ -11,34 +11,45 @@ import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
-from evaluator import LEDGER, verify_manifest  # noqa: E402
+from evaluator import LEDGER, LEDGER_HEAD, entry_mac, verify_manifest  # noqa: E402
 
 
 def main():
-    ok = True
-    prev = "0" * 64
-    n = evals = 0
+    ok, prev, n, evals = True, "0" * 64, 0, 0
     with open(LEDGER) as f:
         for i, line in enumerate(f, 1):
-            e = json.loads(line)
-            h = e.pop("entry_hash")
-            if e["prev_hash"] != prev:
+            if not line.strip():
+                print(f"line {i}: blank line"); ok = False
+                continue
+            try:
+                e = json.loads(line)
+                h = e.pop("entry_hash")
+            except (ValueError, KeyError):
+                print(f"line {i}: unparseable"); ok = False
+                continue
+            if e.get("prev_hash") != prev:
                 print(f"line {i}: broken chain"); ok = False
-            # entry_hash = sha256(prev_hash + entry-without-entry_hash)
-            body = json.dumps(e, sort_keys=True)
-            if hashlib.sha256((prev + body).encode()).hexdigest() != h:
-                print(f"line {i}: entry hash mismatch"); ok = False
-            if "source" in e and hashlib.sha256(e["source"].encode()).hexdigest() != e["program_sha256"]:
+            if entry_mac(e.get("prev_hash", ""), json.dumps(e, sort_keys=True)) != h:
+                print(f"line {i}: MAC mismatch (edited or forged)"); ok = False
+            if "source" in e and hashlib.sha256(e["source"].encode()).hexdigest() != e.get("program_sha256"):
                 print(f"line {i}: program hash mismatch"); ok = False
             prev = h
             n += 1
             evals += "metrics" in e
     try:
-        verify_manifest()
-        print("manifest: OK")
+        with open(LEDGER_HEAD) as f:
+            head = json.load(f)
+        if head["head"] != prev or head["count"] != n:
+            print(f"head pointer mismatch: head says {head['count']} entries, ledger has {n} "
+                  "(truncated or rewritten)"); ok = False
+    except (OSError, ValueError, KeyError) as ex:
+        print(f"head pointer unreadable: {ex}"); ok = False
+    try:
+        verify_manifest(full=True)
+        print("manifest + full runtime content: OK")
     except Exception as ex:
         print(f"manifest: {ex}"); ok = False
-    print(f"ledger: {n} entries ({evals} evaluations), chain {'OK' if ok else 'BROKEN'}")
+    print(f"ledger: {n} entries ({evals} evaluations), {'OK' if ok else 'FAILED'}")
     sys.exit(0 if ok else 1)
 
 

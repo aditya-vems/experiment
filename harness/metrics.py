@@ -72,51 +72,71 @@ class EditError(ValueError):
     pass
 
 
-def apply_edits(g, target, edits, kappa=KAPPA):
-    """Validate and apply a candidate's counterfactual edit list.
+LOCAL_HOPS = 2          # ATEX-CF searches the (l+1)-hop neighbourhood of the target
 
-    Allowed ops (all on existing accounts, no new accounts):
-      {"op":"del", "e":id}               remove transaction id
-      {"op":"rewire", "e":id, "v":acct}  redirect transaction id to account v
-      {"op":"add", "u":a, "v":b, "like":id}  new transaction a->b copying the
-                                         features of transaction `like`, dated
-                                         at the target's timestamp
-    The target transaction itself may not be removed or rewired (that would
-    be a trivial "explanation"). Returns (new graph, touched accounts,
-    mapping old->new edge id).
+
+def _int(v, what):
+    if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
+        raise EditError(f"{what} must be an integer, got {v!r}")
+    return int(v)
+
+
+def apply_edits(g, target, edits, rng, kappa=KAPPA):
+    """Validate and apply a counterfactual edit list (ids in g's numbering).
+
+    Allowed ops, all local to the target transaction t = (s -> d):
+      {"op":"del", "e":id}             remove transaction id; it must touch an
+                                       account within 1 hop of s or d
+      {"op":"rewire", "e":id, "v":a}   redirect transaction id (same locality)
+                                       to account a within 2 hops of s or d
+      {"op":"add", "u":a, "v":b}       new transaction a->b; one end must be s
+                                       or d, the other within 2 hops. Its
+                                       features are chosen HERE (licit amount
+                                       and format marginals, time near t's);
+                                       the candidate cannot plant a signature.
+    The target itself may not be removed or rewired. Returns
+    (new graph, touched accounts, old->new edge id map).
     """
-    if not isinstance(edits, list) or len(edits) == 0:
+    from graphops import node_hops
+    if not isinstance(edits, list) or not edits:
         raise EditError("empty explanation")
     if len(edits) > kappa:
         raise EditError(f"{len(edits)} edits > budget {kappa}")
     n = int(g["num_nodes"]); E = g["edge_index"].shape[1]
-    ei = g["edge_index"].copy(); ea = g["edge_attr"].copy()
+    ei = g["edge_index"].copy(); ea = g["edge_attr"]
+    s, d = int(ei[0, target]), int(ei[1, target])
+    near1 = node_hops(g, [s, d], 1)
+    near2 = node_hops(g, [s, d], LOCAL_HOPS)
     keep = np.ones(E, dtype=bool)
-    add_s, add_d, add_a = [], [], []
-    touched, seen = [], set()
+    add_s, add_d = [], []
+    touched, seen = [s, d], set()
     for ed in edits:
+        if not isinstance(ed, dict):
+            raise EditError("edit must be a dict")
         op = ed.get("op")
         if op in ("del", "rewire"):
-            e = int(ed.get("e", -1))
+            e = _int(ed.get("e"), "e")
             if not 0 <= e < E or e == target or e in seen:
                 raise EditError(f"bad edge id in {ed}")
+            if not (near1[ei[0, e]] or near1[ei[1, e]]):
+                raise EditError(f"edit not local to the target: {ed}")
             seen.add(e)
             touched += [int(ei[0, e]), int(ei[1, e])]
             if op == "del":
                 keep[e] = False
             else:
-                v = int(ed.get("v", -1))
-                if not 0 <= v < n or v == ei[0, e] or v == ei[1, e]:
-                    raise EditError(f"bad rewire target in {ed}")
+                v = _int(ed.get("v"), "v")
+                if not 0 <= v < n or v == ei[0, e] or v == ei[1, e] or not near2[v]:
+                    raise EditError(f"bad or non-local rewire target in {ed}")
                 ei[1, e] = v
                 touched.append(v)
         elif op == "add":
-            u, v, like = int(ed.get("u", -1)), int(ed.get("v", -1)), int(ed.get("like", -1))
-            if not (0 <= u < n and 0 <= v < n and u != v and 0 <= like < E):
+            u, v = _int(ed.get("u"), "u"), _int(ed.get("v"), "v")
+            if not (0 <= u < n and 0 <= v < n and u != v):
                 raise EditError(f"bad add in {ed}")
-            a = ea[like].copy()
-            a[1] = ea[target, 1]
-            add_s.append(u); add_d.append(v); add_a.append(a)
+            if not ((u in (s, d) and near2[v]) or (v in (s, d) and near2[u])):
+                raise EditError(f"added transaction not attached to the target: {ed}")
+            add_s.append(u); add_d.append(v)
             touched += [u, v]
         else:
             raise EditError(f"unknown op in {ed}")
@@ -124,6 +144,60 @@ def apply_edits(g, target, edits, kappa=KAPPA):
     new_id[keep] = np.arange(keep.sum())
     h = {"num_nodes": n, "edge_index": ei[:, keep], "edge_attr": ea[keep]}
     if add_s:
+        k = len(add_s)
+        rows = ea[rng.integers(0, E, size=k)].copy()      # marginal of real traffic
+        rows[:, 0] = rng.normal(ea[:, 0].mean(), ea[:, 0].std(), size=k)
+        rows[:, 1] = np.clip(ea[target, 1] + rng.uniform(-0.01, 0.01, size=k), 0, 1)
         h["edge_index"] = np.concatenate([h["edge_index"], np.array([add_s, add_d])], 1)
-        h["edge_attr"] = np.concatenate([h["edge_attr"], np.array(add_a, dtype=np.float32)], 0)
+        h["edge_attr"] = np.concatenate([h["edge_attr"], rows.astype(np.float32)], 0)
     return h, touched, new_id
+
+
+def random_local_edits(g, target, size, rng):
+    """Null model: `size` random local deletions/additions (same locality rules)."""
+    from graphops import node_hops
+    ei = g["edge_index"]
+    s, d = int(ei[0, target]), int(ei[1, target])
+    near1 = node_hops(g, [s, d], 1)
+    near2 = np.flatnonzero(node_hops(g, [s, d], LOCAL_HOPS))
+    local = np.flatnonzero(near1[ei[0]] | near1[ei[1]])
+    local = local[local != target]
+    edits = []
+    for _ in range(size):
+        if rng.random() < 0.5 and len(local):
+            e = int(rng.choice(local))
+            if all(x.get("e") != e for x in edits):
+                edits.append({"op": "del", "e": e})
+                continue
+        v = int(rng.choice(near2))
+        if v not in (s, d):
+            edits.append({"op": "add", "u": s, "v": v} if rng.random() < 0.5
+                         else {"op": "add", "u": v, "v": d})
+    return edits or [{"op": "add", "u": s, "v": int(rng.choice(near2[near2 != s]))}]
+
+
+def cluster_bootstrap_ci(y, p, clusters, n_boot=300, seed=0):
+    """95% CI of PR-AUC resampling laundering patterns (positives cluster by
+    pattern; negatives resampled per edge)."""
+    rng = np.random.default_rng(seed)
+    pos_c = np.unique(clusters[y == 1])
+    neg = np.flatnonzero(y == 0)
+    by_c = {c: np.flatnonzero((y == 1) & (clusters == c)) for c in pos_c}
+    vals = []
+    for _ in range(n_boot):
+        pc = rng.choice(pos_c, size=len(pos_c))
+        idx = np.concatenate([np.concatenate([by_c[c] for c in pc]),
+                              rng.choice(neg, size=len(neg))])
+        vals.append(pr_auc(y[idx], p[idx]))
+    return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+
+
+def ece(y, p, bins=10):
+    """Expected calibration error (equal-width bins)."""
+    edges = np.linspace(0, 1, bins + 1)
+    out = 0.0
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (p >= lo) & (p < hi if hi < 1 else p <= hi)
+        if m.any():
+            out += m.mean() * abs(p[m].mean() - y[m].mean())
+    return float(out)

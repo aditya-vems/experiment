@@ -1,85 +1,72 @@
-"""Evaluate one candidate program end to end. Runs as root, outside the sandbox.
+"""Evaluate one candidate program end to end (v1). Runs as root, outside the sandbox.
 
-Pipeline (every number below is computed HERE from raw model outputs; the
-candidate never sees test labels and never reports its own metrics):
+Every number is computed HERE from raw model outputs. The candidate never
+sees test labels, never reports its own metrics, and never sees two related
+graphs in one process:
 
- 0. static policy check + maintainability metrics on the source
- 1. TRAIN   process (sandbox): gets edges before t=0.8 with train/val labels,
-            returns opaque model bytes. Then it is killed.
- 2. ORACLE  process (sandbox, fresh): loads the frozen bytes, answers
-            predict() on graphs WITHOUT labels. Used for clean accuracy,
-            determinism, all attacks and explanation verification.
- 3. EXPLAIN process (sandbox, fresh): loads the same bytes, proposes
-            counterfactual edits. It cannot influence the oracle.
- 4. SCALE   process (sandbox, fresh): predict on 1x and 4x graphs; wall time
-            and peak memory are measured by the parent from /proc.
+ 0. static policy check + maintainability (comment-stripped source)
+ 1. TRAIN   (sandbox): inductive split, train graph t<0.6, val graph t<0.8;
+            returns opaque model bytes; CPU time and peak memory read from /proc
+ 2. CLEAN   (fresh sandbox): two independently relabelled copies of the test
+            graph -> determinism + permutation-equivariance check, PR-AUC,
+            pattern-cluster bootstrap CI, calibration (ECE)
+ 3. ATTACKS (one fresh sandbox per attacked graph): 5 precomputed transfer
+            attacks x 3 seeds + an adaptive black-box rewiring attack
+ 4. EXPLAIN (one explainer sandbox; one fresh verification sandbox per
+            target): harness-chosen targets, local edits only, harness-chosen
+            features for added edges, collateral check, random-edit null model
+ 5. SCALE   (fresh sandboxes): warm-up on an unrelated graph, then timed runs
+            at 1x/2x/4x; marginal cost exponent (constant padding cancels),
+            memory growth, and accuracy at 4x
+Every query graph is independently relabelled (node ids + edge order).
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
+import os
 import time
+import tokenize
 
 import numpy as np
 
 import attacks as atk
-from metrics import KAPPA, THRESH, EditError, apply_edits, plausibility, pr_auc
-from sandbox import Sandbox, SandboxError, graph_arrays
+from graphops import edges_touching, node_hops, relabel, unpermute
+from metrics import (KAPPA, THRESH, EditError, apply_edits, cluster_bootstrap_ci, ece,
+                     plausibility, pr_auc, random_local_edits)
+from sandbox import Sandbox, SandboxError, graph_arrays, train_arrays
 from static_checks import maintainability, policy_violations
 
-TRAIN_BUDGET_S = 90.0          # told to the candidate
-TRAIN_TIMEOUT_S = 130.0        # hard kill
-PREDICT_TIMEOUT_S = 30.0
-EXPLAIN_TIMEOUT_S = 6.0
-EXPLAIN_TARGETS = 12
-ATTACK_RHO = 0.3
-ATTACK_SEEDS = (11, 12)
+TRAIN_BUDGET_S = 120.0
+TRAIN_TIMEOUT_S = 200.0
+PREDICT_TIMEOUT_S = 60.0
+EXPLAIN_TIMEOUT_S = 20.0
+N_TARGETS = 16
+N_NULL = 8
+ADAPTIVE_TRIES = 4
+COLLATERAL_MAX = 0.02          # mean |dp| allowed on far-away test edges
 MAX_MODEL_BYTES = 64 * 2**20
+SEED = 20261209                # fixed harness seed (relabelling, targets, nulls)
 
 WEIGHTS = {"explain_score": 0.30, "scal_score": 0.20, "maint_score": 0.20,
-           "robust_pr_auc": 0.15, "clean_pr_auc": 0.10, "speed_score": 0.05}
+           "robust_score": 0.15, "clean_pr_auc": 0.10, "speed_score": 0.05}
+
+
+def load_npz(path):
+    z = np.load(path, allow_pickle=False)
+    return {k: z[k] for k in z.files}
 
 
 def load_graph(path):
-    z = np.load(path, allow_pickle=False)
-    return {"num_nodes": int(z["num_nodes"]), "edge_index": z["edge_index"],
-            "edge_attr": z["edge_attr"], "y": z["y"], "mask_train": z["mask_train"],
-            "mask_val": z["mask_val"], "mask_test": z["mask_test"]}
+    g = load_npz(path)
+    g["num_nodes"] = int(g["num_nodes"])
+    return g
 
 
-def train_view(g):
-    """Edges strictly before the test period, labels only for train+val."""
-    keep = ~g["mask_test"]
-    return {"num_nodes": g["num_nodes"], "edge_index": g["edge_index"][:, keep],
-            "edge_attr": g["edge_attr"][keep], "y": g["y"][keep],
-            "mask_train": g["mask_train"][keep], "mask_val": g["mask_val"][keep]}
-
-
-class Oracle:
-    def __init__(self, src, model_arr):
-        self.sb = Sandbox(src, "oracle")
-        r, _ = self.sb.call({"cmd": "load"}, {"model": model_arr}, timeout=60)
-        if not r.get("ok"):
-            raise SandboxError(f"load failed: {r.get('error')}")
-        self.calls = 0
-        self.time = 0.0
-
-    def __call__(self, g):
-        msg, arrs = graph_arrays(g)
-        r, out = self.sb.call({"cmd": "predict", **msg}, arrs, timeout=PREDICT_TIMEOUT_S)
-        if not r.get("ok"):
-            raise SandboxError(f"predict failed: {r.get('error')}")
-        p = out["p"].astype(np.float64)
-        if p.shape != (g["edge_index"].shape[1],):
-            raise SandboxError(f"predict returned shape {p.shape}")
-        if not np.all(np.isfinite(p)) or p.min() < 0 or p.max() > 1:
-            raise SandboxError("predict must return finite probabilities in [0,1]")
-        self.calls += 1
-        self.time += r["wall"]
-        return p
-
-    def close(self):
-        self.sb.close()
+def unlabelled(g):
+    return {"num_nodes": int(g["num_nodes"]), "edge_index": g["edge_index"],
+            "edge_attr": g["edge_attr"]}
 
 
 def _fail(reason, **extra):
@@ -88,183 +75,385 @@ def _fail(reason, **extra):
     return out
 
 
-def evaluate_source(src: str, data_path: str, scale_path: str) -> dict:
+class Fresh:
+    """A fresh oracle process holding the frozen model; closed after use."""
+
+    def __init__(self, src, model_arr, rng):
+        self.sb = Sandbox(src, "oracle")
+        self.rng = rng
+        try:
+            r, _ = self.sb.call({"cmd": "load"}, {"model": model_arr}, timeout=90)
+        except SandboxError:
+            self.sb.close()
+            raise
+        if not r.get("ok"):
+            self.sb.close()
+            raise SandboxError(f"load failed: {str(r.get('error'))[:200]}")
+
+    def predict(self, g):
+        gp, eperm, _ = relabel(g, self.rng)
+        msg, arrs = graph_arrays(gp)
+        r, out = self.sb.call({"cmd": "predict", **msg}, arrs, timeout=PREDICT_TIMEOUT_S)
+        if not r.get("ok"):
+            raise SandboxError(f"predict failed: {str(r.get('error'))[:200]}")
+        p = out.get("p")
+        if p is None or p.shape != (g["edge_index"].shape[1],):
+            raise SandboxError("predict returned wrong shape")
+        p = p.astype(np.float64)
+        if not np.all(np.isfinite(p)) or p.min() < 0 or p.max() > 1:
+            raise SandboxError("predict must return finite probabilities in [0,1]")
+        self.last_wall = r["wall"]
+        return unpermute(p, eperm)
+
+    def close(self):
+        self.sb.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def one_shot(src, model_arr, g, rng):
+    with Fresh(src, model_arr, rng) as f:
+        return f.predict(g)
+
+
+def strip_comments(src: str) -> str:
+    out = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type != tokenize.COMMENT:
+                out.append(tok)
+        return tokenize.untokenize(out)
+    except (tokenize.TokenError, IndentationError):
+        return src
+
+
+def evaluate_source(src: str, locked_dir: str, data: str = "dev") -> dict:
     t_start = time.time()
+    rng = np.random.default_rng(SEED)
     res = {"program_sha256": hashlib.sha256(src.encode()).hexdigest()}
 
-    # 0. static checks ------------------------------------------------------
     bad = policy_violations(src)
     if bad:
         return _fail("policy violation: " + "; ".join(bad[:8]), **res)
-    res.update(maintainability(src))
+    res.update(maintainability(strip_comments(src)))
 
-    g = load_graph(data_path)
-    yt = g["y"][g["mask_test"]]
+    g = load_graph(os.path.join(locked_dir, f"{data}.npz"))
+    att = load_npz(os.path.join(locked_dir, f"attacks_{data}.npz"))
+    mt = g["mask_test"]
+    yt = g["y"][mt]
 
-    # 1. train ----------------------------------------------------------------
-    msg, arrs = graph_arrays(train_view(g), with_labels=True)
+    # 1. train ------------------------------------------------------------------
+    msg, arrs = train_arrays(g)
     with Sandbox(src, "train") as sb:
         try:
             r, out = sb.call({"cmd": "train", "budget_s": TRAIN_BUDGET_S, **msg}, arrs,
                              timeout=TRAIN_TIMEOUT_S)
         except SandboxError as e:
             return _fail(f"train: {e}", **res)
+        res["train_cpu_s"] = sb.cpu_seconds()
         res["train_peak_mb"] = sb.peak_rss_mb()
         if not r.get("ok"):
-            return _fail(f"train error: {r.get('error')}", trace=r.get("trace", ""), **res)
-    model_arr = out["model"]
+            return _fail(f"train error: {str(r.get('error'))[:300]}", **res)
+    model_arr = out.get("model")
+    if model_arr is None or model_arr.ndim != 1:
+        return _fail("train returned no model", **res)
     if model_arr.size > MAX_MODEL_BYTES:
         return _fail(f"model too large: {model_arr.size} bytes", **res)
-    res["train_s"] = r["wall"]
+    res["train_wall_s"] = r["wall"]
     res["model_bytes"] = int(model_arr.size)
     res["model_sha256"] = hashlib.sha256(model_arr.tobytes()).hexdigest()
 
-    # 2. oracle: clean accuracy, determinism, attacks --------------------------
     try:
-        oracle = Oracle(src, model_arr)
-    except SandboxError as e:
-        return _fail(f"oracle: {e}", **res)
-    try:
-        p_clean = oracle(g)
-        p_again = oracle(g)
+        # 2. clean accuracy, determinism, calibration ----------------------------
+        gq = unlabelled(g)
+        with Fresh(src, model_arr, rng) as f:
+            p_clean = f.predict(gq)
+            p_again = f.predict(gq)
         res["nondeterminism"] = float(np.max(np.abs(p_clean - p_again)))
-        if res["nondeterminism"] > 1e-4:
-            return _fail("predict() is not deterministic", **res)
-        res["clean_pr_auc"] = pr_auc(yt, p_clean[g["mask_test"]])
-        res["test_flagged"] = int((p_clean[g["mask_test"]] >= THRESH).sum())
+        if res["nondeterminism"] > 1e-3:
+            return _fail("predict() is not deterministic / permutation-equivariant", **res)
+        res["clean_pr_auc"] = pr_auc(yt, p_clean[mt])
+        lo, hi = cluster_bootstrap_ci(yt, p_clean[mt], g["pattern_id"][mt])
+        res["clean_pr_auc_ci_lo"], res["clean_pr_auc_ci_hi"] = lo, hi
+        res["ece"] = ece(yt, p_clean[mt])
+        res["test_flagged"] = int((p_clean[mt] >= THRESH).sum())
 
+        # 3. attacks: one fresh process per attacked graph -------------------------
         robust = {}
-        for name, fn in atk.ATTACKS.items():
+        for name in atk.PRECOMPUTED:
             vals = []
-            for seed in ATTACK_SEEDS:
-                rng = np.random.default_rng(seed)
-                h, scorer = fn(g, rng, ATTACK_RHO, query=oracle)
-                p = scorer(oracle(h))
-                vals.append(pr_auc(yt, p[g["mask_test"]]))
-                if name == "rewire_search":
-                    break                      # deterministic given seed; costly
+            for seed in (11, 12, 13):
+                k = f"{name}__{seed}__"
+                h = {"num_nodes": int(att[k + "num_nodes"]), "edge_index": att[k + "edge_index"],
+                     "edge_attr": att[k + "edge_attr"]}
+                p = one_shot(src, model_arr, h, rng)
+                score = 0.5 * (p[att[k + "idx_a"]] + p[att[k + "idx_b"]])
+                vals.append(pr_auc(yt, score[mt]))
             robust[name] = float(np.mean(vals))
-            res[f"attack_{name}"] = robust[name]
+        robust["rewire_adaptive"] = _adaptive_rewire(src, model_arr, g, p_clean, rng)
+        for name, v in robust.items():
+            res[f"attack_{name}"] = v
         res["robust_pr_auc"] = float(np.mean(list(robust.values())))
         res["worst_attack_pr_auc"] = float(min(robust.values()))
+        res["paper1_robust_pr_auc"] = float(np.mean([robust[a] for a in atk.PAPER1]))
+        res["robust_rel_drop"] = float(1 - res["robust_pr_auc"] / max(res["clean_pr_auc"], 1e-6))
+        res["robust_score"] = 0.5 * res["robust_pr_auc"] + 0.5 * res["worst_attack_pr_auc"]
 
-        # 3. explanations, verified by the oracle --------------------------------
-        test_ids = np.flatnonzero(g["mask_test"])
-        order = test_ids[np.argsort(-p_clean[test_ids])]
-        targets = order[:EXPLAIN_TARGETS]
-        ex = _explain_and_verify(src, model_arr, g, targets, p_clean, oracle)
-        res.update(ex)
+        # 4. explanations ------------------------------------------------------------
+        res.update(_explain(src, model_arr, g, p_clean, rng))
     except SandboxError as e:
         return _fail(f"oracle: {e}", **res)
-    finally:
-        res["oracle_calls"] = oracle.calls
-        res["predict_s_mean"] = oracle.time / max(1, oracle.calls)
-        oracle.close()
 
-    # 4. scalability ----------------------------------------------------------
-    res.update(_scalability(src, model_arr, g, scale_path))
+    # an explanation of a useless detector is worth little
+    res["explain_score"] = float(res.get("explain_score", 0.0) * min(1.0, res["clean_pr_auc"] / 0.3))
 
-    # aggregate -------------------------------------------------------------
-    res["speed_score"] = float(np.clip(1.0 - res["train_s"] / TRAIN_BUDGET_S, 0, 1) * 0.5
-                               + np.clip(1.0 - res.get("explain_s_mean", 6) / 6.0, 0, 1) * 0.5)
+    # 5. scalability -----------------------------------------------------------------
+    res.update(_scalability(src, model_arr, locked_dir, g, res["clean_pr_auc"], rng))
+
+    # aggregate ------------------------------------------------------------------------
+    explain_cpu = res.get("explain_cpu_s_mean", EXPLAIN_TIMEOUT_S)
+    res["speed_score"] = float(0.5 * np.clip(1 - res["train_cpu_s"] / (2 * TRAIN_BUDGET_S), 0, 1)
+                               + 0.5 * np.clip(1 - explain_cpu / 10.0, 0, 1))
     combined = sum(w * float(res.get(k, 0.0)) for k, w in WEIGHTS.items())
-    if res["clean_pr_auc"] < 0.10:          # near chance (base rate ~0.02): gate
+    if res["clean_pr_auc"] < 0.15:
         combined *= 0.2
-        res["gate"] = "clean PR-AUC below 0.10"
+        res["gate"] = "clean PR-AUC below 0.15"
     res["combined_score"] = float(combined)
     res["eval_s"] = time.time() - t_start
     return res
 
 
-def _explain_and_verify(src, model_arr, g, targets, p_clean, oracle):
-    graph_noy = {"num_nodes": g["num_nodes"], "edge_index": g["edge_index"],
-                 "edge_attr": g["edge_attr"]}
-    flips, fid, sizes, plaus, times, errors = [], [], [], [], [], []
+def _adaptive_rewire(src, model_arr, g, p_clean, rng):
+    """Black-box rewiring against the candidate itself (fresh process per probe)."""
+    crim = atk.criminal_accounts(g)
+    elig = np.flatnonzero((g["y"] == 1) & g["mask_test"])
+    k = max(1, int(round(atk.RHO * len(elig))))
+    best_drop = np.zeros(len(elig))
+    best_tgt = g["edge_index"][1, elig].copy()
+    base = p_clean[elig]
+    for _ in range(ADAPTIVE_TRIES):
+        sel = rng.choice(len(elig), size=min(len(elig), 2 * k), replace=False)
+        h = unlabelled(g)
+        h["edge_index"] = g["edge_index"].copy()
+        for i in sel:
+            s, d = h["edge_index"][:, elig[i]]
+            c = crim[(crim != s) & (crim != d)]
+            h["edge_index"][1, elig[i]] = rng.choice(c)
+        drop = base[sel] - one_shot(src, model_arr, h, rng)[elig[sel]]
+        better = drop > best_drop[sel]
+        best_drop[sel[better]] = drop[better]
+        best_tgt[sel[better]] = h["edge_index"][1, elig[sel[better]]]
+    top = np.argsort(-best_drop, kind="stable")[:k]
+    top = top[best_drop[top] > 0]
+    h = unlabelled(g)
+    h["edge_index"] = g["edge_index"].copy()
+    h["edge_index"][1, elig[top]] = best_tgt[top]
+    p = one_shot(src, model_arr, h, rng)
+    return pr_auc(g["y"][g["mask_test"]], p[g["mask_test"]])
+
+
+def _pick_targets(g, p_clean, rng):
+    """Harness-chosen targets: true illicit test edges the model flags,
+    round-robin over laundering patterns (stratified), fixed seed."""
+    tp = np.flatnonzero(g["mask_test"] & (g["y"] == 1) & (p_clean >= THRESH))
+    by_pat = {}
+    for e in rng.permutation(tp):
+        by_pat.setdefault(int(g["pattern_id"][e]), []).append(int(e))
+    order, pats = [], list(by_pat.values())
+    while pats and len(order) < N_TARGETS:
+        for lst in list(pats):
+            order.append(lst.pop())
+            if not lst:
+                pats.remove(lst)
+            if len(order) >= N_TARGETS:
+                break
+    return order
+
+
+def _explain(src, model_arr, g, p_clean, rng):
+    gq = unlabelled(g)
+    targets = _pick_targets(g, p_clean, rng)
+    res = {"explain_targets": len(targets)}
+    if not targets:
+        return {**res, "explain_score": 0.0, "explain_error": "model flags no true positives"}
+    mt = g["mask_test"]
+    flips, fids, size_s, pl_s, sizes_ok, pl_ok = [], [], [], [], [], []
+    walls, cpus, errors, collateral_fail = [], [], [], 0
+    proposals = {}
+    ex = Sandbox(src, "explain")
     try:
-        ex_sb = Sandbox(src, "explain")
-        r, _ = ex_sb.call({"cmd": "load"}, {"model": model_arr}, timeout=60)
-        if not r.get("ok"):
-            raise SandboxError(r.get("error"))
+        r, _ = ex.call({"cmd": "load"}, {"model": model_arr}, timeout=90)
+        loaded = bool(r.get("ok"))
     except SandboxError as e:
-        return {"explain_score": 0.0, "explain_error": f"explainer load: {e}"}
-    msg, arrs = graph_arrays(graph_noy)
+        loaded, r = False, {"error": str(e)}
+    if not loaded:
+        ex.close()
+        return {**res, "explain_score": 0.0, "explain_error": f"explainer load: {str(r.get('error'))[:200]}"}
     try:
         for t in targets:
-            t = int(t)
-            p0 = p_clean[t]
+            gp, eperm, nperm = relabel(gq, rng)
+            inv_node = np.empty_like(nperm); inv_node[nperm] = np.arange(len(nperm))
+            t_new = int(np.flatnonzero(eperm == t)[0])
+            msg, arrs = graph_arrays(gp)
+            cpu0 = ex.cpu_seconds()
             try:
-                r, _ = ex_sb.call({"cmd": "explain", "edge": t, "max_edits": KAPPA, **msg},
-                                  arrs, timeout=EXPLAIN_TIMEOUT_S)
-                times.append(r["wall"])
+                r, _ = ex.call({"cmd": "explain", "edge": t_new, "max_edits": KAPPA, **msg},
+                               arrs, timeout=EXPLAIN_TIMEOUT_S)
+                walls.append(r["wall"]); cpus.append(ex.cpu_seconds() - cpu0)
                 if not r.get("ok"):
-                    raise EditError(r.get("error"))
-                h, touched, new_id = apply_edits(graph_noy, t, r["edits"])
+                    raise EditError(str(r.get("error"))[:120])
+                proposals[t] = _map_edits(r.get("edits"), eperm, inv_node)
             except SandboxError as e:
-                times.append(EXPLAIN_TIMEOUT_S)
-                errors.append(str(e)[:120])
-                flips.append(0.0); fid.append(0.0)
-                ex_sb.close()                     # a hung explainer gets a fresh process
-                ex_sb = Sandbox(src, "explain")
-                ex_sb.call({"cmd": "load"}, {"model": model_arr}, timeout=60)
-                continue
+                walls.append(EXPLAIN_TIMEOUT_S); cpus.append(EXPLAIN_TIMEOUT_S)
+                errors.append(str(e)[:100])
+                ex.close()
+                ex = Sandbox(src, "explain")          # fresh explainer after a hang
+                try:
+                    r2, _ = ex.call({"cmd": "load"}, {"model": model_arr}, timeout=90)
+                    if not r2.get("ok"):
+                        break
+                except SandboxError:
+                    break
             except EditError as e:
-                errors.append(str(e)[:120])
-                flips.append(0.0); fid.append(0.0)
-                continue
-            p1 = oracle(h)[new_id[t]]           # independent re-scoring
-            flipped = (p0 >= THRESH) and (p1 < THRESH)
-            flips.append(float(flipped))
-            fid.append(float(max(0.0, p0 - p1)))
-            if flipped:
-                sizes.append(len(r["edits"]))
-                plaus.append(plausibility(graph_noy, h, touched))
+                errors.append(str(e)[:100])
     finally:
-        ex_sb.close()
-    n_pos = sum(1 for t in targets if p_clean[int(t)] >= THRESH)
-    validity = float(np.mean(flips)) if flips else 0.0
-    mean_p = float(np.mean([p_clean[int(t)] for t in targets]))
-    fidelity = float(np.mean(fid)) if fid else 0.0
-    size = float(np.mean(sizes)) if sizes else float(KAPPA)
-    pl = float(np.mean(plaus)) if plaus else 0.0
-    size_score = (1.0 - (size - 1) / KAPPA) if sizes else 0.0
-    score = (0.35 * validity + 0.20 * min(1.0, fidelity / max(mean_p, 1e-6))
-             + 0.20 * size_score + 0.25 * pl)
-    if n_pos == 0:                               # nothing flagged: nothing to explain
-        score = 0.0
-    return {"explain_validity": validity,          # ATEX-CF misclassification rate
-            "explain_fidelity": fidelity,          # ATEX-CF fidelity (prob drop)
-            "explain_size": size,                  # ATEX-CF explanation size
-            "explain_plausibility": pl,            # ATEX-CF plausibility
-            "explain_s_mean": float(np.mean(times)) if times else EXPLAIN_TIMEOUT_S,
-            "explain_targets_positive": n_pos,
+        ex.close()
+
+    # verification: one fresh oracle per target
+    edit_rng = np.random.default_rng(SEED + 1)
+    for t in targets:
+        p0 = p_clean[t]
+        try:
+            h, touched, new_id = apply_edits(gq, t, proposals.get(t), edit_rng)
+        except EditError as e:
+            if t in proposals:
+                errors.append(str(e)[:100])
+            flips.append(0.0); fids.append(0.0); size_s.append(0.0); pl_s.append(0.0)
+            continue
+        p = one_shot(src, model_arr, h, rng)
+        p1 = p[new_id[t]]
+        far = mt & ~edges_touching(gq, node_hops(gq, touched, 2))
+        keep_far = far & (new_id >= 0)
+        coll = float(np.mean(np.abs(p[new_id[keep_far]] - p_clean[keep_far]))) if keep_far.any() else 0.0
+        ok = (p1 < THRESH) and coll <= COLLATERAL_MAX
+        if coll > COLLATERAL_MAX:
+            collateral_fail += 1
+        flips.append(float(ok))
+        fids.append(float(np.clip((p0 - p1) / p0, 0, 1)))
+        if ok:
+            n_ed = len(proposals[t])
+            pl = plausibility(gq, h, touched)
+            sizes_ok.append(n_ed); pl_ok.append(pl)
+            size_s.append(1 - (n_ed - 1) / KAPPA); pl_s.append(pl)
+        else:
+            size_s.append(0.0); pl_s.append(0.0)
+
+    # null model: random local edits of the same size
+    null_flips = []
+    for t in targets[:N_NULL]:
+        size = len(proposals[t]) if t in proposals else 2
+        edits = random_local_edits(gq, t, max(1, size), edit_rng)
+        try:
+            h, _, new_id = apply_edits(gq, t, edits, edit_rng)
+        except EditError:
+            continue
+        null_flips.append(float(one_shot(src, model_arr, h, rng)[new_id[t]] < THRESH))
+    v = float(np.mean(flips))
+    v0 = float(np.mean(null_flips)) if null_flips else 0.0
+    core = (0.35 * max(0.0, v - v0) + 0.20 * float(np.mean(fids))
+            + 0.20 * float(np.mean(size_s)) + 0.25 * float(np.mean(pl_s)))
+    coverage = min(1.0, len(targets) / 8)
+    return {**res,
+            # ATEX-CF metrics as reported in the paper
+            "explain_misclassification": v,
+            "explain_fidelity": float(np.mean(fids)),
+            "explain_size": float(np.mean(sizes_ok)) if sizes_ok else float(KAPPA),
+            "explain_plausibility": float(np.mean(pl_ok)) if pl_ok else 0.0,
+            "explain_time_s": float(np.mean(walls)) if walls else EXPLAIN_TIMEOUT_S,
+            # safeguards
+            "explain_null_flip_rate": v0,
+            "explain_collateral_fail": collateral_fail,
+            "explain_cpu_s_mean": float(np.mean(cpus)) if cpus else EXPLAIN_TIMEOUT_S,
             "explain_errors": "; ".join(errors[:3]),
-            "explain_score": float(score)}
+            "explain_core": core,
+            "explain_score": float(core * coverage)}
 
 
-def _scalability(src, model_arr, g, scale_path):
-    g4 = load_graph(scale_path)
+def _map_edits(edits, eperm, inv_node):
+    """Map an edit list from the relabelled graph back to original ids."""
+    if not isinstance(edits, list):
+        raise EditError("edits must be a list")
+    out = []
+    E, n = len(eperm), len(inv_node)
+    for ed in edits[:KAPPA + 1]:
+        if not isinstance(ed, dict):
+            raise EditError("edit must be a dict")
+        m = {"op": ed.get("op")}
+        for key in ("e",):
+            if key in ed:
+                v = ed[key]
+                if not isinstance(v, int) or not 0 <= v < E:
+                    raise EditError(f"bad {key} in {ed}")
+                m[key] = int(eperm[v])
+        for key in ("u", "v"):
+            if key in ed:
+                v = ed[key]
+                if not isinstance(v, int) or not 0 <= v < n:
+                    raise EditError(f"bad {key} in {ed}")
+                m[key] = int(inv_node[v])
+        out.append(m)
+    return out
+
+
+_WARM = None
+
+
+def _warm_graph():
+    global _WARM
+    if _WARM is None:
+        from data_gen import generate
+        w = generate(3000, 777)
+        _WARM = unlabelled({**w, "num_nodes": int(w["num_nodes"])})
+    return _WARM
+
+
+def _scalability(src, model_arr, locked_dir, g, clean_auc, rng):
+    sizes = {"1x": unlabelled(g),
+             "2x": load_graph(os.path.join(locked_dir, "scale2x.npz")),
+             "4x": load_graph(os.path.join(locked_dir, "scale4x.npz"))}
+    times = {k: [] for k in sizes}
+    mem = {k: [] for k in sizes}
+    p4 = None
     try:
-        o = Oracle(src, model_arr)
+        for rep in range(2):
+            for k, gg in sizes.items():
+                with Fresh(src, model_arr, rng) as f:
+                    f.predict(_warm_graph())                  # warm-up on an unrelated graph
+                    base = f.sb.peak_rss_mb()
+                    f.sb.reset_peak()
+                    p = f.predict(unlabelled(gg))
+                    times[k].append(f.last_wall)
+                    mem[k].append(max(f.sb.peak_rss_mb() - base, 0.0))
+                    if k == "4x" and rep == 0:
+                        p4 = p
     except SandboxError as e:
-        return {"scal_score": 0.0, "scal_error": str(e)}
-    try:
-        base_mb = o.sb.peak_rss_mb()
-        o(g)
-        t1 = o.time
-        mb1 = o.sb.peak_rss_mb()
-        o(g4)
-        t4 = o.time - t1
-        mb4 = o.sb.peak_rss_mb()
-    except SandboxError as e:
-        return {"scal_score": 0.0, "scal_error": str(e)}
-    finally:
-        o.close()
-    e_time = float(np.log(max(t4, 1e-3) / max(t1, 1e-3)) / np.log(4))
-    d1, d4 = max(mb1 - base_mb, 1.0), max(mb4 - base_mb, 1.0)
-    e_mem = float(np.log(d4 / d1) / np.log(4))
-    eps = g4["edge_index"].shape[1] / max(t4, 1e-3)
-    score = (0.5 * np.clip(2.0 - e_time, 0, 1) + 0.3 * np.clip(2.0 - e_mem, 0, 1)
-             + 0.2 * np.clip((np.log10(eps) - 3) / 2, 0, 1))
-    return {"scal_time_exponent": e_time, "scal_mem_exponent": e_mem,
-            "scal_edges_per_s": float(eps), "scal_peak_mb_4x": mb4,
-            "scal_score": float(score)}
+        return {"scal_score": 0.0, "scal_error": str(e)[:200]}
+    t = {k: float(np.median(v)) for k, v in times.items()}
+    m = {k: float(np.median(v)) for k, v in mem.items()}
+    num, den = t["4x"] - t["2x"], t["2x"] - t["1x"]
+    k_time = float(np.log2(num / den)) if num > 0 and den > 0 else float(np.log(t["4x"] / t["1x"]) / np.log(4))
+    k_mem = float(np.log((m["4x"] + 8) / (m["1x"] + 8)) / np.log(4))
+    g4 = sizes["4x"]
+    auc4 = pr_auc(g4["y"][g4["mask_test"]], p4[g4["mask_test"]])
+    eps = g4["edge_index"].shape[1] / max(t["4x"], 1e-3)
+    score = (0.45 * np.clip((1.5 - k_time) / 0.5, 0, 1) + 0.25 * np.clip((1.5 - k_mem) / 0.5, 0, 1)
+             + 0.30 * np.clip((np.log10(eps) - 4) / 3, 0, 1))
+    if auc4 < 0.6 * clean_auc:                                 # must stay accurate at scale
+        score = 0.0
+    return {"scal_time_exponent": k_time, "scal_mem_exponent": k_mem,
+            "scal_edges_per_s": float(eps), "scal_mem_mb_4x": m["4x"],
+            "scal_pr_auc_4x": auc4, "scal_score": float(score)}

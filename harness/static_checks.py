@@ -19,7 +19,9 @@ BANNED_NAMES = {"eval", "exec", "compile", "__import__", "open", "globals", "loc
                 "vars", "getattr", "setattr", "delattr", "breakpoint", "input", "memoryview"}
 BANNED_ATTRS = {"__dict__", "__class__", "__globals__", "__code__", "__subclasses__",
                 "__builtins__", "__getattribute__", "__reduce__", "__reduce_ex__",
-                "__setstate__", "system", "popen", "load_library", "_C"}
+                "__setstate__", "system", "popen", "load_library", "_C", "os", "sys",
+                "open", "FileIO", "fork", "hub", "cpp_extension", "ctypes", "library",
+                "share_memory_", "from_file", "subprocess", "importlib"}
 REQUIRED_FUNCS = ("build_and_train", "load", "predict", "explain")
 
 

@@ -57,14 +57,19 @@ def main():
             if cmd == "exit":
                 return
             if role == "train" and cmd == "train":
-                g = dict(arr)
-                g["num_nodes"] = int(msg["num_nodes"])
-                blob = cand.build_and_train(g, float(msg["budget_s"]))
+                n = int(msg["num_nodes"])
+                tr = {"num_nodes": n, "edge_index": arr["tr_edge_index"],
+                      "edge_attr": arr["tr_edge_attr"], "y": arr["tr_y"]}
+                va = {"num_nodes": n, "edge_index": arr["va_edge_index"],
+                      "edge_attr": arr["va_edge_attr"], "y": arr["va_y"],
+                      "mask_val": arr["va_mask"]}
+                blob = cand.build_and_train(tr, va, float(msg["budget_s"]))
                 if not isinstance(blob, (bytes, bytearray)):
                     raise TypeError("build_and_train must return bytes")
                 reply({"ok": True, "t": time.perf_counter() - t0},
                       {"model": np.frombuffer(bytes(blob), dtype=np.uint8)})
-                return
+                role = "done"          # stays alive (idle) so the parent can read CPU time
+                continue
             if role in ("oracle", "explain") and cmd == "load":
                 model = cand.load(arr["model"].tobytes())
                 reply({"ok": True})
@@ -88,7 +93,7 @@ def main():
             reply({"ok": False, "error": f"{type(e).__name__}: {e}",
                    "trace": traceback.format_exc()[-2000:]})
             if role == "train":
-                return
+                role = "done"
 
 
 def _sanitize_edits(edits):

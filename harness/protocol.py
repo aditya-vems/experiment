@@ -12,6 +12,7 @@ Header: {"msg": {...json...}, "arrays": [[name, dtype, shape], ...]}
 from __future__ import annotations
 
 import json
+import math
 import struct
 
 import numpy as np
@@ -50,6 +51,18 @@ def read_exact(read, n: int) -> bytes:
 
 
 def decode_stream(read) -> tuple[dict, dict]:
+    """Decode one frame. Any malformation is reported as ProtocolError."""
+    try:
+        return _decode(read)
+    except ProtocolError:
+        raise
+    except TimeoutError:
+        raise
+    except Exception as e:  # JSON, type, value, overflow errors from hostile frames
+        raise ProtocolError(f"malformed frame: {type(e).__name__}: {e}") from None
+
+
+def _decode(read):
     (hlen,) = struct.unpack(">Q", read_exact(read, 8))
     if hlen > MAX_HEADER_BYTES:
         raise ProtocolError("header too large")
@@ -57,14 +70,18 @@ def decode_stream(read) -> tuple[dict, dict]:
     if not isinstance(header, dict) or set(header) != {"msg", "arrays"}:
         raise ProtocolError("malformed header")
     arrays, total = {}, 0
+    if not isinstance(header["arrays"], list) or len(header["arrays"]) > 64:
+        raise ProtocolError("arrays must be a short list")
     for item in header["arrays"]:
-        name, dtype, shape = item
-        if dtype not in ALLOWED_DTYPES or not isinstance(name, str):
+        if not (isinstance(item, list) and len(item) == 3):
             raise ProtocolError(f"bad array spec {item!r}")
-        shape = tuple(int(s) for s in shape)
-        if any(s < 0 for s in shape):
-            raise ProtocolError("negative shape")
-        nbytes = int(np.prod(shape, dtype=np.int64)) * np.dtype(dtype).itemsize
+        name, dtype, shape = item
+        if dtype not in ALLOWED_DTYPES or not isinstance(name, str) or not isinstance(shape, list):
+            raise ProtocolError(f"bad array spec {item!r}")
+        if len(shape) > 4 or not all(isinstance(x, int) and 0 <= x < 2**40 for x in shape):
+            raise ProtocolError("bad shape")
+        shape = tuple(shape)
+        nbytes = math.prod(shape) * np.dtype(dtype).itemsize   # python ints: no overflow
         total += nbytes
         if total > MAX_FRAME_BYTES:
             raise ProtocolError("frame too large")

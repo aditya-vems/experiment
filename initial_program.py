@@ -1,14 +1,21 @@
 """Candidate: AML transaction classifier on a directed multigraph.
 
 Contract (enforced by the evaluator):
-  build_and_train(graph, budget_s) -> bytes   train within budget_s seconds
+  build_and_train(train_graph, val_graph, budget_s) -> bytes
+        train_graph: transactions with t < 0.6, all labelled (y)
+        val_graph:   transactions with t < 0.8, labelled (y), mask_val marks
+                     the validation period; test transactions are never given
   load(blob) -> model
   predict(model, graph) -> float32[num_edges] calibrated P(illicit); 0.5 = decision
   explain(model, graph, edge_id, max_edits) -> list of edits that flip edge_id
-        edits: {"op":"del","e":i} | {"op":"rewire","e":i,"v":acct}
-               | {"op":"add","u":a,"v":b,"like":i}
-graph: dict(num_nodes, edge_index int64[2,E], edge_attr float32[E,5],
-            and for training only: y int64[E], mask_train, mask_val bool[E]).
+        edits (local to the target t = s->d; at most max_edits):
+          {"op":"del","e":i}          i touches an account within 1 hop of s or d
+          {"op":"rewire","e":i,"v":a} same locality; a within 2 hops of s or d
+          {"op":"add","u":a,"v":b}    one end is s or d, other within 2 hops;
+                                      the evaluator chooses the new edge's features
+graph: dict(num_nodes, edge_index int64[2,E], edge_attr float32[E,5]).
+Node ids and edge order are randomly permuted on every call: models must be
+inductive and permutation-equivariant (no node-id features).
 Only torch, numpy and the standard numeric modules may be imported.
 """
 
@@ -75,16 +82,17 @@ def _tensors(g):
             torch.as_tensor(g["edge_attr"], dtype=torch.float32), int(g["num_nodes"]))
 
 
-def build_and_train(graph, budget_s):
+def build_and_train(train_graph, val_graph, budget_s):
     t0 = time.time()
     torch.manual_seed(0)
-    ei, ea, n = _tensors(graph)
-    y = torch.as_tensor(graph["y"], dtype=torch.float32)
-    tr = torch.as_tensor(graph["mask_train"])
-    va = torch.as_tensor(graph["mask_val"])
+    ei, ea, n = _tensors(train_graph)
+    y = torch.as_tensor(train_graph["y"], dtype=torch.float32)
+    vei, vea, vn = _tensors(val_graph)
+    vy = torch.as_tensor(val_graph["y"], dtype=torch.float32)
+    va = torch.as_tensor(val_graph["mask_val"])
     model = MultiGNN()
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
-    pos_w = torch.tensor((1 - y[tr].mean()) / y[tr].mean().clamp(min=1e-4)).sqrt()
+    pos_w = ((1 - y.mean()) / y.mean().clamp(min=1e-4)).sqrt()
     lossf = nn.BCEWithLogitsLoss(pos_weight=pos_w)
     best, best_state = -1.0, None
     for epoch in range(400):
@@ -92,19 +100,18 @@ def build_and_train(graph, budget_s):
             break
         model.train()
         opt.zero_grad()
-        logit = model(ei, ea, n)
-        loss = lossf(logit[tr], y[tr])
+        loss = lossf(model(ei, ea, n), y)
         loss.backward()
         opt.step()
         if epoch % 5 == 0:
             model.eval()
             with torch.no_grad():
-                s = model(ei, ea, n)[va].numpy()
-            ap = average_precision(y[va].numpy(), s)
+                s = model(vei, vea, vn)[va].numpy()
+            ap = average_precision(vy[va].numpy(), s)
             if ap > best:
                 best, best_state = ap, {k: v.clone() for k, v in model.state_dict().items()}
     model.load_state_dict(best_state)
-    _calibrate(model, ei, ea, n, y, va)
+    _calibrate(model, vei, vea, vn, vy, va)
     buf = io.BytesIO()
     torch.save(model.state_dict(), buf)
     return buf.getvalue()
@@ -149,7 +156,10 @@ def explain(model, graph, edge_id, max_edits):
     tgt = ei[1].clone()
     edits = []
     touching = ((ei[0] == s) | (ei[1] == s) | (ei[0] == d) | (ei[1] == d)).nonzero().flatten()
-    touching = touching[touching != edge_id][-30:].tolist()
+    touching = touching[touching != edge_id]
+    # most recent transactions first (closest in time to the target)
+    order = torch.argsort((ea[touching, 1] - ea[edge_id, 1]).abs())
+    touching = touching[order][:20].tolist()
 
     def score(k, t):
         idx = k.nonzero().flatten()

@@ -2,3 +2,6 @@ locked/
 __pycache__/
 *.pyc
 openevolve_output/
+smoke_v1.txt
+run_log.txt
+wandb/
