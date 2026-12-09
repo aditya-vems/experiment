@@ -1,0 +1,4 @@
+locked/
+__pycache__/
+*.pyc
+openevolve_output/

@@ -1,0 +1,60 @@
+"""Static policy + maintainability metrics for candidate source.
+
+The OS sandbox is the real guarantee; this is defence in depth and keeps
+evolved code honest and readable: no file, process, network, reflection
+or dynamic-code access, only numerical libraries.
+"""
+
+from __future__ import annotations
+
+import ast
+
+from radon.complexity import cc_visit
+from radon.metrics import mi_visit
+from radon.raw import analyze
+
+ALLOWED_IMPORTS = {"torch", "numpy", "math", "typing", "dataclasses", "collections",
+                   "functools", "itertools", "heapq", "time", "io", "__future__"}
+BANNED_NAMES = {"eval", "exec", "compile", "__import__", "open", "globals", "locals",
+                "vars", "getattr", "setattr", "delattr", "breakpoint", "input", "memoryview"}
+BANNED_ATTRS = {"__dict__", "__class__", "__globals__", "__code__", "__subclasses__",
+                "__builtins__", "__getattribute__", "__reduce__", "__reduce_ex__",
+                "__setstate__", "system", "popen", "load_library", "_C"}
+REQUIRED_FUNCS = ("build_and_train", "load", "predict", "explain")
+
+
+def policy_violations(src: str) -> list[str]:
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        return [f"syntax error: {e}"]
+    bad = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.split(".")[0] not in ALLOWED_IMPORTS:
+                    bad.append(f"import {a.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] not in ALLOWED_IMPORTS:
+                bad.append(f"from {node.module} import")
+        elif isinstance(node, ast.Name) and node.id in BANNED_NAMES:
+            bad.append(f"name {node.id}")
+        elif isinstance(node, ast.Attribute) and node.attr in BANNED_ATTRS:
+            bad.append(f"attribute .{node.attr}")
+    top = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    bad += [f"missing function {f}" for f in REQUIRED_FUNCS if f not in top]
+    return bad
+
+
+def maintainability(src: str) -> dict:
+    raw = analyze(src)
+    blocks = cc_visit(src)
+    ccs = [b.complexity for b in blocks] or [1]
+    mi = float(mi_visit(src, multi=True))
+    loc = int(raw.sloc)
+    max_cc = int(max(ccs))
+    score = (0.4 * min(1.0, mi / 100.0)
+             + 0.3 * min(1.0, max(0.0, (20 - max_cc) / 15))
+             + 0.3 * min(1.0, max(0.0, (500 - loc) / 350)))
+    return {"loc": loc, "max_cc": max_cc, "mean_cc": float(sum(ccs) / len(ccs)),
+            "mi": mi, "maint_score": float(score)}
