@@ -1,10 +1,11 @@
 """Harness-level test: explain sandbox forges a reply on the oracle sandbox's channel."""
+import os; ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import sys
-sys.path.insert(0, "/home/claude/evo/harness")
+sys.path.insert(0, ROOT + "/harness")
 import numpy as np
 from sandbox import Sandbox
-good = open("/home/claude/evo/redteam_regression/benign.py").read()
-evil = open("/home/claude/evo/redteam_regression/evil_explain.py").read()
+good = open(ROOT + "/redteam_regression/benign.py").read()
+evil = open(ROOT + "/redteam_regression/evil_explain.py").read()
 A = Sandbox(good, "oracle")
 r, _ = A.call({"cmd": "load"}, {"model": np.zeros(1, np.uint8)})
 print("oracle load:", r)

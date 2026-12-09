@@ -19,6 +19,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import sys
 import time
@@ -29,8 +30,12 @@ LOCKED = os.path.join(ROOT, "locked")
 HARNESS = os.path.join(ROOT, "harness")
 MANIFEST = os.path.join(LOCKED, "manifest.json")
 LEDGER = os.path.join(LOCKED, "ledger.jsonl")
-LEDGER_HEAD = "/root/.secrets/ledger_head.json"
-HMAC_KEY = "/root/.secrets/ledger_hmac_key"
+# Secrets live outside the project. AML_SECRETS_DIR lets a reviewer's private
+# copy use its own key and head pointer; candidates cannot set the evaluator's
+# environment.
+SECRETS = os.environ.get("AML_SECRETS_DIR", "/root/.secrets")
+LEDGER_HEAD = os.path.join(SECRETS, "ledger_head.json")
+HMAC_KEY = os.path.join(SECRETS, "ledger_hmac_key")
 RUNTIME_TREES = ["/opt/py", "/home/claude/venv/lib/python3.12/site-packages"]
 
 
@@ -160,12 +165,12 @@ def evaluate(program_path: str) -> dict:
         entry["manifest_sha256"] = verify_manifest()       # before importing harness code
         if HARNESS not in sys.path:
             sys.path.insert(0, HARNESS)
-        from evaluate_core import evaluate_source
-        metrics = evaluate_source(src, LOCKED, "dev")
+        from evaluate_core import evaluate_all
+        metrics = evaluate_all(src, LOCKED, "dev")
     except Exception as e:
         metrics = {"combined_score": 0.0, "error": f"{type(e).__name__}: {e}",
                    "trace": traceback.format_exc()[-1500:]}
     entry["metrics"] = metrics
     append_ledger(entry)
     return {k: float(v) for k, v in metrics.items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}

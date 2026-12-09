@@ -163,11 +163,11 @@ def _ap(y, s):
 def leak_report(g: dict) -> dict:
     """AP of trivial label-free rules on the test split (higher of s and -s)."""
     ea, ei, y = g["edge_attr"], g["edge_index"], g["y"]
-    m = split_masks(ea[:, 1])["test"]
+    m = g["mask_test"] if "mask_test" in g else split_masks(ea[:, 1])["test"]
     n = int(g["num_nodes"])
     rules = {"amount": ea[:, 0], "timestamp": ea[:, 1]}
-    for j, name in enumerate(("fmt_wire", "fmt_ach", "fmt_card")):
-        rules[name] = ea[:, 2 + j]
+    for j in range(2, ea.shape[1]):                   # every categorical column
+        rules[f"col{j}"] = ea[:, j]
     vals, counts = np.unique(ea[:, 0], return_counts=True)
     rules["dup_amount"] = counts[np.searchsorted(vals, ea[:, 0])].astype(float)
     deg = np.bincount(ei[0], minlength=n) + np.bincount(ei[1], minlength=n)
@@ -175,7 +175,7 @@ def leak_report(g: dict) -> dict:
     # B's heuristic: incident edges with similar amount, time and same format
     key_t = np.floor(ea[:, 1] / 0.05).astype(np.int64)
     key_a = np.floor(ea[:, 0] / 0.1).astype(np.int64)
-    fmt = ea[:, 2:5].argmax(1)
+    fmt = ea[:, 2:].argmax(1)
     sim = np.zeros(len(y))
     from collections import Counter
     for side in (0, 1):

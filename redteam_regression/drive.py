@@ -1,6 +1,7 @@
 """Drive harness Sandbox directly with a candidate file; calls load() and prints reply."""
+import os; ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import sys, os, json
-sys.path.insert(0, "/home/claude/evo/harness")
+sys.path.insert(0, ROOT + "/harness")
 import numpy as np
 from sandbox import Sandbox
 from static_checks import policy_violations

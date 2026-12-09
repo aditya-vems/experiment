@@ -46,7 +46,8 @@ def degrees(g, nodes):
 
 
 def plausibility(g0, g1, touched):
-    """ATEX-CF S_plau = 2(1 - sigmoid(L)), L = a_deg*DegAnom + a_cyc*CycleViol.
+    """Directed-cycle VARIANT of ATEX-CF S_plau (used in the optimised score;
+    the paper-exact version is atex_plausibility below). S_plau = 2(1 - sigmoid(L)), L = a_deg*DegAnom + a_cyc*CycleViol.
 
     DegAnom   : sum over touched accounts |d' - d| / (1 + d)
     CycleViol : same normalised change of directed 2- and 3-cycle counts
@@ -201,3 +202,53 @@ def ece(y, p, bins=10):
         if m.any():
             out += m.mean() * abs(p[m].mean() - y[m].mean())
     return float(out)
+
+
+# --- ATEX-CF paper-exact plausibility (Zhang et al., ICLR 2026, Eq. 3, 4, 9) -------
+
+def undirected_simple(g):
+    a = simple_adj(g)
+    a = ((a + a.T) > 0).astype(np.float64).tocsr()
+    a.setdiag(0); a.eliminate_zeros()
+    return a
+
+
+def clustering(a, nodes):
+    """Local clustering coefficient of `nodes` in undirected simple graph a."""
+    nodes = np.asarray(nodes, dtype=np.int64)
+    if len(nodes) == 0:
+        return np.zeros(0)
+    rows = a[nodes]
+    k = np.asarray(rows.sum(1)).ravel()
+    tri2 = np.asarray((rows @ a).multiply(rows).sum(1)).ravel()     # 2 x triangles
+    den = k * (k - 1)
+    return np.where(den > 0, tri2 / np.maximum(den, 1), 0.0)
+
+
+def atex_plausibility(g0, g1, touched):
+    """S_plau = 2(1 - sigmoid(k L)), k = 1, L = 1.5 DegAnom + 1.0 MotifViol.
+
+    DegAnom  (Eq. 3): sum over touched accounts |deg' - deg| / (1 + deg),
+                      deg = multigraph degree (in + out transactions).
+    MotifViol (Eq. 4): sum |c'(v) - c(v)| of the local clustering coefficient on
+                      the undirected simple projection, over every account
+                      whose coefficient can change (touched accounts and
+                      their neighbours before or after the edit), which equals
+                      the paper's sum over the local subgraph V_sub.
+    """
+    touched = np.unique(np.asarray(touched, dtype=np.int64))
+    if len(touched) == 0:
+        return 1.0
+    d0, d1 = degrees(g0, touched), degrees(g1, touched)
+    deg_anom = float(np.sum(np.abs(d1 - d0) / (1 + d0)))
+    n0, n1 = int(g0["num_nodes"]), int(g1["num_nodes"])
+    a0, a1 = undirected_simple(g0), undirected_simple(g1)
+    old = touched[touched < n0]
+    nb = set(old.tolist())
+    for a, n in ((a0, n0), (a1, n1)):
+        t = touched[touched < n]
+        nb.update(a[t].indices.tolist())
+    vs = np.array(sorted(v for v in nb if v < min(n0, n1)), dtype=np.int64)
+    motif = float(np.sum(np.abs(clustering(a1, vs) - clustering(a0, vs))))
+    L = ALPHA_DEG * deg_anom + ALPHA_CYC * motif
+    return float(2.0 * (1.0 - 1.0 / (1.0 + np.exp(-L))))

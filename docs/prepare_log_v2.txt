@@ -1,0 +1,33 @@
+syn_dev: 90698 edges, 520 test positives; leak test passed (worst strict rule AP 0.0828 vs base 0.0290)
+syn_holdout: 90763 edges, 500 test positives; leak test passed (worst strict rule AP 0.0798 vs base 0.0276)
+syn_scale2x: 181506 edges, 851 test positives; leak test passed (worst strict rule AP 0.0627 vs base 0.0237)
+syn_scale4x: 363132 edges, 1587 test positives; leak test passed (worst strict rule AP 0.0623 vs base 0.0221)
+ibm_dev: 186272 edges, 238 test positives; leak test passed (worst strict rule AP 0.0121 vs base 0.0079)
+ibm_holdout: 187324 edges, 242 test positives; leak test passed (worst strict rule AP 0.0144 vs base 0.0082)
+ibm_scale2x: 346837 edges, 255 test positives; leak test passed (worst strict rule AP 0.0071 vs base 0.0046)
+ibm_scale4x: 727022 edges, 255 test positives; leak test passed (worst strict rule AP 0.0033 vs base 0.0022)
+syn_dev: surrogate val AP 0.175 test AP 0.154
+  rewire_random: surrogate PR-AUC 0.138
+  rewire_search: surrogate PR-AUC 0.102
+  mule_insert: surrogate PR-AUC 0.069
+  node_bypass: surrogate PR-AUC 0.141
+  camouflage: surrogate PR-AUC 0.201
+syn_holdout: surrogate val AP 0.153 test AP 0.082
+  rewire_random: surrogate PR-AUC 0.078
+  rewire_search: surrogate PR-AUC 0.055
+  mule_insert: surrogate PR-AUC 0.044
+  node_bypass: surrogate PR-AUC 0.081
+  camouflage: surrogate PR-AUC 0.104
+ibm_dev: surrogate val AP 0.532 test AP 0.486
+  rewire_random: surrogate PR-AUC 0.469
+  rewire_search: surrogate PR-AUC 0.347
+  mule_insert: surrogate PR-AUC 0.425
+  node_bypass: surrogate PR-AUC 0.482
+  camouflage: surrogate PR-AUC 0.479
+ibm_holdout: surrogate val AP 0.659 test AP 0.574
+  rewire_random: surrogate PR-AUC 0.562
+  rewire_search: surrogate PR-AUC 0.386
+  mule_insert: surrogate PR-AUC 0.437
+  node_bypass: surrogate PR-AUC 0.573
+  camouflage: surrogate PR-AUC 0.566
+exit 0

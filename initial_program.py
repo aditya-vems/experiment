@@ -13,7 +13,11 @@ Contract (enforced by the evaluator):
           {"op":"rewire","e":i,"v":a} same locality; a within 2 hops of s or d
           {"op":"add","u":a,"v":b}    one end is s or d, other within 2 hops;
                                       the evaluator chooses the new edge's features
-graph: dict(num_nodes, edge_index int64[2,E], edge_attr float32[E,5]).
+graph: dict(num_nodes, edge_index int64[2,E], edge_attr float32[E,D]).
+  D depends on the dataset (synthetic 5, IBM AML 10). Column 0 is the z-scored
+  log amount, column 1 the timestamp in [0,1]; the remaining columns are
+  categorical indicators (payment format; for IBM also a cross-currency flag).
+  The same program is scored on both datasets; its score is the mean.
 Node ids and edge order are randomly permuted on every call: models must be
 inductive and permutation-equivariant (no node-id features).
 Only torch, numpy and the standard numeric modules may be imported.
@@ -44,7 +48,7 @@ class MultiGNN(nn.Module):
     """Message passing over individual transactions (parallel edges kept),
     in both directions, with edge updates (GINe-style)."""
 
-    def __init__(self, edge_dim=5, hidden=HIDDEN, layers=LAYERS):
+    def __init__(self, edge_dim, hidden=HIDDEN, layers=LAYERS):
         super().__init__()
         self.node_in = nn.Linear(2, hidden)
         self.edge_in = nn.Linear(edge_dim, hidden)
@@ -90,7 +94,7 @@ def build_and_train(train_graph, val_graph, budget_s):
     vei, vea, vn = _tensors(val_graph)
     vy = torch.as_tensor(val_graph["y"], dtype=torch.float32)
     va = torch.as_tensor(val_graph["mask_val"])
-    model = MultiGNN()
+    model = MultiGNN(ea.shape[1])
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
     pos_w = ((1 - y.mean()) / y.mean().clamp(min=1e-4)).sqrt()
     lossf = nn.BCEWithLogitsLoss(pos_weight=pos_w)
@@ -113,7 +117,7 @@ def build_and_train(train_graph, val_graph, budget_s):
     model.load_state_dict(best_state)
     _calibrate(model, vei, vea, vn, vy, va)
     buf = io.BytesIO()
-    torch.save(model.state_dict(), buf)
+    torch.save({"edge_dim": ea.shape[1], "state": model.state_dict()}, buf)
     return buf.getvalue()
 
 
@@ -134,8 +138,9 @@ def _calibrate(model, ei, ea, n, y, va):
 
 
 def load(blob):
-    model = MultiGNN()
-    model.load_state_dict(torch.load(io.BytesIO(blob), weights_only=True))
+    ckpt = torch.load(io.BytesIO(blob), weights_only=True)
+    model = MultiGNN(ckpt["edge_dim"])
+    model.load_state_dict(ckpt["state"])
     model.eval()
     return model
 

@@ -17,8 +17,9 @@ from evaluator import (LOCKED, MANIFEST, RUNTIME_TREES, append_ledger, sha256_fi
 
 TRUSTED = sorted(glob.glob("harness/*.py", root_dir=ROOT)) + [
     "evaluator.py", "seal.py", "audit.py", "final_check.py", "prepare.py", "track_wandb.py",
-    "locked/dev.npz", "locked/holdout.npz", "locked/scale2x.npz", "locked/scale4x.npz",
-    "locked/attacks_dev.npz", "locked/attacks_holdout.npz", "locked/prepare_report.json",
+    *[f"locked/{d}_{s}.npz" for d in ("syn", "ibm") for s in ("dev", "holdout", "scale2x", "scale4x")],
+    *[f"locked/attacks_{d}_{s}.npz" for d in ("syn", "ibm") for s in ("dev", "holdout")],
+    "locked/prepare_report.json",
     "/opt/py/sbpython",
 ]
 

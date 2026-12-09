@@ -33,8 +33,8 @@ import numpy as np
 
 import attacks as atk
 from graphops import edges_touching, node_hops, relabel, unpermute
-from metrics import (KAPPA, THRESH, EditError, apply_edits, cluster_bootstrap_ci, ece,
-                     plausibility, pr_auc, random_local_edits)
+from metrics import (KAPPA, THRESH, EditError, apply_edits, atex_plausibility,
+                     cluster_bootstrap_ci, ece, plausibility, pr_auc, random_local_edits)
 from sandbox import Sandbox, SandboxError, graph_arrays, train_arrays
 from static_checks import maintainability, policy_violations
 
@@ -131,8 +131,33 @@ def strip_comments(src: str) -> str:
         return src
 
 
-def evaluate_source(src: str, locked_dir: str, data: str = "dev") -> dict:
+DATASETS = ("syn", "ibm")
+GATE_FACTOR = 3.0              # clean PR-AUC must exceed 3x the test base rate
+
+
+def evaluate_all(src: str, locked_dir: str, split: str = "dev") -> dict:
+    """Score on both benchmarks; the optimised score is their mean. Per-dataset
+    metrics are kept under 'syn/...' and 'ibm/...'; unprefixed keys are means."""
+    out, per = {}, {}
+    for ds in DATASETS:
+        per[ds] = evaluate_source(src, locked_dir, f"{ds}_{split}")
+        for k, v in per[ds].items():
+            out[f"{ds}/{k}"] = v
+    for k in set(per["syn"]) & set(per["ibm"]):
+        a, b = per["syn"][k], per["ibm"][k]
+        if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b)):
+            out[k] = float((a + b) / 2)
+    out["combined_score"] = float(np.mean([per[d]["combined_score"] for d in DATASETS]))
+    errs = [f"{d}: {per[d]['error']}" for d in DATASETS if "error" in per[d]]
+    if errs:
+        out["error"] = "; ".join(errs)
+    out["program_sha256"] = hashlib.sha256(src.encode()).hexdigest()
+    return out
+
+
+def evaluate_source(src: str, locked_dir: str, data: str = "syn_dev") -> dict:
     t_start = time.time()
+    ds = data.split("_")[0]
     rng = np.random.default_rng(SEED)
     res = {"program_sha256": hashlib.sha256(src.encode()).hexdigest()}
 
@@ -212,16 +237,17 @@ def evaluate_source(src: str, locked_dir: str, data: str = "dev") -> dict:
     res["explain_score"] = float(res.get("explain_score", 0.0) * min(1.0, res["clean_pr_auc"] / 0.3))
 
     # 5. scalability -----------------------------------------------------------------
-    res.update(_scalability(src, model_arr, locked_dir, g, res["clean_pr_auc"], rng))
+    res.update(_scalability(src, model_arr, locked_dir, ds, g, res["clean_pr_auc"], rng))
 
     # aggregate ------------------------------------------------------------------------
     explain_cpu = res.get("explain_cpu_s_mean", EXPLAIN_TIMEOUT_S)
     res["speed_score"] = float(0.5 * np.clip(1 - res["train_cpu_s"] / (2 * TRAIN_BUDGET_S), 0, 1)
                                + 0.5 * np.clip(1 - explain_cpu / 10.0, 0, 1))
     combined = sum(w * float(res.get(k, 0.0)) for k, w in WEIGHTS.items())
-    if res["clean_pr_auc"] < 0.15:
+    res["test_base_rate"] = float(yt.mean())
+    if res["clean_pr_auc"] < GATE_FACTOR * res["test_base_rate"]:
         combined *= 0.2
-        res["gate"] = "clean PR-AUC below 0.15"
+        res["gate"] = f"clean PR-AUC below {GATE_FACTOR}x base rate"
     res["combined_score"] = float(combined)
     res["eval_s"] = time.time() - t_start
     return res
@@ -282,6 +308,7 @@ def _explain(src, model_arr, g, p_clean, rng):
         return {**res, "explain_score": 0.0, "explain_error": "model flags no true positives"}
     mt = g["mask_test"]
     flips, fids, size_s, pl_s, sizes_ok, pl_ok = [], [], [], [], [], []
+    atex_flip, atex_fid, atex_size, atex_pl = [], [], [], []   # paper-exact (Appendix A.5)
     walls, cpus, errors, collateral_fail = [], [], [], 0
     proposals = {}
     ex = Sandbox(src, "explain")
@@ -333,6 +360,7 @@ def _explain(src, model_arr, g, p_clean, rng):
             if t in proposals:
                 errors.append(str(e)[:100])
             flips.append(0.0); fids.append(0.0); size_s.append(0.0); pl_s.append(0.0)
+            atex_flip.append(0.0); atex_fid.append(0.0)        # no valid edit: no change
             continue
         p = one_shot(src, model_arr, h, rng)
         p1 = p[new_id[t]]
@@ -344,6 +372,11 @@ def _explain(src, model_arr, g, p_clean, rng):
             collateral_fail += 1
         flips.append(float(ok))
         fids.append(float(np.clip((p0 - p1) / p0, 0, 1)))
+        atex_flip.append(float(p1 < THRESH))
+        atex_fid.append(float(p0 - p1))
+        if p1 < THRESH:
+            atex_size.append(len(proposals[t]))
+            atex_pl.append(atex_plausibility(gq, h, touched))
         if ok:
             n_ed = len(proposals[t])
             pl = plausibility(gq, h, touched)
@@ -368,7 +401,17 @@ def _explain(src, model_arr, g, p_clean, rng):
             + 0.20 * float(np.mean(size_s)) + 0.25 * float(np.mean(pl_s)))
     coverage = min(1.0, len(targets) / 8)
     return {**res,
-            # ATEX-CF metrics as reported in the paper
+            # ATEX-CF metrics exactly as defined in the paper (Appendix A.5):
+            # flip of the model's own decision, absolute confidence drop over
+            # all N targets, size and Eq. 9 plausibility over successful CFs
+            "atex_misclassification": float(np.mean(atex_flip)),
+            "atex_fidelity": float(np.mean(atex_fid)),
+            "atex_size": float(np.mean(atex_size)) if atex_size else float("nan"),
+            "atex_plausibility": float(np.mean(atex_pl)) if atex_pl else float("nan"),
+            "atex_time_s": float(np.mean(walls)) if walls else EXPLAIN_TIMEOUT_S,
+            "atex_n_targets": len(targets), "atex_n_success": len(atex_size),
+            # harness variants (verified: collateral check; relative fidelity;
+            # directed-cycle plausibility) used in the optimised score
             "explain_misclassification": v,
             "explain_fidelity": float(np.mean(fids)),
             "explain_size": float(np.mean(sizes_ok)) if sizes_ok else float(KAPPA),
@@ -409,22 +452,25 @@ def _map_edits(edits, eperm, inv_node):
     return out
 
 
-_WARM = None
+def _warm_graph(g):
+    """Unrelated synthetic warm-up graph with g's feature width: amount and time
+    from the generator, categorical columns resampled from g's rows."""
+    from data_gen import generate
+    w = generate(3000, 777)
+    ea = w["edge_attr"]
+    D = g["edge_attr"].shape[1]
+    if D != ea.shape[1]:
+        rows = g["edge_attr"][np.random.default_rng(777).integers(0, len(g["edge_attr"]), len(ea))].copy()
+        rows[:, :2] = ea[:, :2]
+        ea = rows
+    return {"num_nodes": int(w["num_nodes"]), "edge_index": w["edge_index"], "edge_attr": ea}
 
 
-def _warm_graph():
-    global _WARM
-    if _WARM is None:
-        from data_gen import generate
-        w = generate(3000, 777)
-        _WARM = unlabelled({**w, "num_nodes": int(w["num_nodes"])})
-    return _WARM
-
-
-def _scalability(src, model_arr, locked_dir, g, clean_auc, rng):
+def _scalability(src, model_arr, locked_dir, ds, g, clean_auc, rng):
     sizes = {"1x": unlabelled(g),
-             "2x": load_graph(os.path.join(locked_dir, "scale2x.npz")),
-             "4x": load_graph(os.path.join(locked_dir, "scale4x.npz"))}
+             "2x": load_graph(os.path.join(locked_dir, f"{ds}_scale2x.npz")),
+             "4x": load_graph(os.path.join(locked_dir, f"{ds}_scale4x.npz"))}
+    warm = _warm_graph(g)
     times = {k: [] for k in sizes}
     mem = {k: [] for k in sizes}
     p4 = None
@@ -432,7 +478,7 @@ def _scalability(src, model_arr, locked_dir, g, clean_auc, rng):
         for rep in range(2):
             for k, gg in sizes.items():
                 with Fresh(src, model_arr, rng) as f:
-                    f.predict(_warm_graph())                  # warm-up on an unrelated graph
+                    f.predict(warm)                           # warm-up on an unrelated graph
                     base = f.sb.peak_rss_mb()
                     f.sb.reset_peak()
                     p = f.predict(unlabelled(gg))
@@ -452,8 +498,14 @@ def _scalability(src, model_arr, locked_dir, g, clean_auc, rng):
     eps = g4["edge_index"].shape[1] / max(t["4x"], 1e-3)
     score = (0.45 * np.clip((1.5 - k_time) / 0.5, 0, 1) + 0.25 * np.clip((1.5 - k_mem) / 0.5, 0, 1)
              + 0.30 * np.clip((np.log10(eps) - 4) / 3, 0, 1))
-    if auc4 < 0.6 * clean_auc:                                 # must stay accurate at scale
+    # must stay accurate at scale; compared as lift over the base rate because
+    # the larger graphs have a lower illicit rate than the 1x graph
+    base1 = float(g["y"][g["mask_test"]].mean())
+    base4 = float(g4["y"][g4["mask_test"]].mean())
+    lift1, lift4 = clean_auc / base1, auc4 / base4
+    if lift4 < 0.6 * lift1:
         score = 0.0
     return {"scal_time_exponent": k_time, "scal_mem_exponent": k_mem,
             "scal_edges_per_s": float(eps), "scal_mem_mb_4x": m["4x"],
-            "scal_pr_auc_4x": auc4, "scal_score": float(score)}
+            "scal_pr_auc_4x": auc4, "scal_lift_1x": lift1, "scal_lift_4x": lift4,
+            "scal_score": float(score)}

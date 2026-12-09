@@ -15,16 +15,18 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 from evaluator import HARNESS, LEDGER, LOCKED, append_ledger, verify_manifest  # noqa: E402
 
-KEYS = ["combined_score", "clean_pr_auc", "clean_pr_auc_ci_lo", "clean_pr_auc_ci_hi",
-        "robust_pr_auc", "worst_attack_pr_auc", "paper1_robust_pr_auc",
-        "explain_score", "explain_misclassification", "explain_fidelity", "explain_size",
-        "explain_plausibility", "explain_null_flip_rate", "scal_score", "maint_score"]
+PER_DS = ["combined_score", "clean_pr_auc", "clean_pr_auc_ci_lo", "clean_pr_auc_ci_hi",
+          "test_base_rate", "robust_pr_auc", "worst_attack_pr_auc", "paper1_robust_pr_auc",
+          "explain_score", "atex_misclassification", "atex_fidelity", "atex_size",
+          "atex_plausibility", "atex_time_s", "explain_misclassification",
+          "explain_null_flip_rate", "scal_score", "maint_score"]
+KEYS = ["combined_score"] + [f"{d}/{k}" for d in ("syn", "ibm") for k in PER_DS]
 
 
 def main(k: int):
     verify_manifest()
     sys.path.insert(0, HARNESS)
-    from evaluate_core import evaluate_source
+    from evaluate_core import evaluate_all
     best = {}
     with open(LEDGER) as f:
         for line in f:
@@ -39,7 +41,7 @@ def main(k: int):
         out = {}
         for name, data in (("holdout", "holdout"), ("dev_rerun", "dev")):
             try:
-                out[name] = evaluate_source(src, LOCKED, data)
+                out[name] = evaluate_all(src, LOCKED, data)
             except Exception as ex:
                 out[name] = {"error": f"{type(ex).__name__}: {ex}"}
         append_ledger({"event": "final_check", "program_sha256": sha,

@@ -36,7 +36,7 @@ def main():
     with open(LEDGER) as f:
         for line in f:
             e = json.loads(line)
-            if e.get("event") in ("seal", "holdout"):
+            if e.get("event") or "source" not in e:      # seal / final_check records
                 run.log({f"event/{e['event']}": 1}, step=step)
                 step += 1
                 continue

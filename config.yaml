@@ -76,7 +76,7 @@ database:
   exploitation_ratio: 0.6
 
 evaluator:
-  timeout: 480
+  timeout: 2400
   max_retries: 1
   cascade_evaluation: false
   parallel_evaluations: 1

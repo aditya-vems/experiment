@@ -1,7 +1,8 @@
+import os; ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import sys, numpy as np
-sys.path.insert(0, "/home/claude/evo/harness")
+sys.path.insert(0, ROOT + "/harness")
 from sandbox import Sandbox
-src = open("/home/claude/evo/redteam_regression/collude.py").read()
+src = open(ROOT + "/redteam_regression/collude.py").read()
 g = {"edge_index": np.array([[0,1,2,3],[1,2,3,0]], np.int64), "edge_attr": np.zeros((4,5), np.float32)}
 m = np.zeros(4, np.uint8)
 o = Sandbox(src, "oracle"); print("oracle load", o.call({"cmd":"load"},{"model":m})[0].get("ok"))

@@ -20,9 +20,9 @@ def _feats(ei, n):
 
 
 class RefGNN(nn.Module):
-    def __init__(self, hidden=48, layers=3):
+    def __init__(self, edge_dim=5, hidden=48, layers=3):
         super().__init__()
-        self.node_in, self.edge_in = nn.Linear(2, hidden), nn.Linear(5, hidden)
+        self.node_in, self.edge_in = nn.Linear(2, hidden), nn.Linear(edge_dim, hidden)
         self.fwd = nn.ModuleList(nn.Linear(2 * hidden, hidden) for _ in range(layers))
         self.rev = nn.ModuleList(nn.Linear(2 * hidden, hidden) for _ in range(layers))
         self.upd = nn.ModuleList(nn.Linear(3 * hidden, hidden) for _ in range(layers))
@@ -58,7 +58,7 @@ def train_reference(g, epochs=250, seed=0):
     va = g["mask_val"][keep]
     y = torch.as_tensor(g["y"][keep], dtype=torch.float32)
     ei, ea, n = _t(sub)
-    model = RefGNN()
+    model = RefGNN(ea.shape[1])
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
     pw = ((1 - y[tr].mean()) / y[tr].mean()).sqrt()
     lossf = nn.BCEWithLogitsLoss(pos_weight=pw)
