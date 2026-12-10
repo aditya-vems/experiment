@@ -244,9 +244,9 @@ def insertion_check(name, g, report):
               f"{null95:.3f}); time-only AUC {auc_t:.3f} (reported)",
               flush=True)
         if auc > max(0.6, null95):
-            if name.startswith("ibm") and case == "cf_add":    # IBM adds are not scored
+            if name.startswith("ibm") and case in ("cf_add", "mule_insert_hop2"):   # not scored on IBM
                 out[case]["reported_only"] = True
-                print(f"  (IBM cf_add: adds are not scored on IBM; reported, not refused)", flush=True)
+                print(f"  (IBM {case}: not scored on IBM; reported, not refused)", flush=True)
                 continue
             raise SystemExit(f"INSERTION CHECK FAILED: {name} {case} inserted edges are detectable")
     # round 3 (C3-2): RELATIONAL check. A moved or inserted row must also fit
@@ -281,6 +281,27 @@ def insertion_check(name, g, report):
         if len(same):
             ord_sent += list(rng.choice(same, size=min(4, len(same)), replace=False))
     ord_sent = np.array(ord_sent, dtype=np.int64)
+    # round 3 verification (N3): hop 1 (s -> mule) at the mule's RECEIVING
+    # side, against real past rows received by ordinary accounts that also
+    # send rows with the same columns (the pool mule_insert draws from)
+    hop1 = ia[np.flatnonzero(ia != ib)]
+    ei_g = g["edge_index"]
+    # control drawn by the SAME procedure as mule_insert: a random past row
+    # with these columns sent by an ordinary account that also received such
+    # a row in the past; then one of its past received rows with the columns
+    ord_recv = []
+    past_g = ~g["mask_test"]
+    for r in hop1:
+        same = np.all(ea_[:, 2:] == hm["edge_attr"][r, 2:], axis=1) & past_g
+        rows_s = np.flatnonzero(same & ordinary[ei_g[0]])
+        rows_r = np.flatnonzero(same & ordinary[ei_g[1]])
+        rows_s = rows_s[np.isin(ei_g[0, rows_s], ei_g[1, rows_r])]
+        for _ in range(4 if len(rows_s) else 0):
+            r_s = int(rng.choice(rows_s))
+            c = rows_r[(ei_g[1, rows_r] == ei_g[0, r_s]) & (rows_r != r_s)]
+            if len(c):
+                ord_recv.append(int(rng.choice(c)))
+    ord_recv = np.array(ord_recv, dtype=np.int64)
     mtc = ic[mt]                                          # test rows, hc ids
     unmoved_licit = np.setdiff1d(mtc[g["y"][mt] == 0], moved)
     # cover rows changed their SENDER (now the laundering account s);
@@ -319,6 +340,7 @@ def insertion_check(name, g, report):
         # receiver). The mule's amount deviation (a laundering-sized payment
         # from an ordinary account) is the attack itself: reported, not refused
         "mule_hop2_sender_vs_ordinary_sent": (_rel(hm, hop2)[:, S_HABIT], _rel(g, ord_sent)[:, S_HABIT]),
+        "mule_hop1_receiver_vs_ordinary_received": (_rel(hm, hop1)[:, R_ALL], _rel(g, ord_recv)[:, R_ALL]),
         "mule_hop2_receiver_vs_laundering": (_rel(hm, hop2)[:, R_ALL], _rel(hm, ia[mt[g["y"][mt] == 1]])[:, R_ALL]),
         # matched controls only: cover payments are sent by laundering
         # accounts by definition, so the control is real payments sent by
@@ -353,7 +375,7 @@ def insertion_check(name, g, report):
     # robust_score) and, on IBM, counterfactual adds (not scored, and the
     # IBM null model uses no adds). Their checks are REPORTED, not refused
     def _reported_only(case):
-        return case.startswith("camouflage") or (name.startswith("ibm") and case.startswith("cf_add"))
+        return case.startswith("camouflage") or (name.startswith("ibm") and case.startswith(("cf_add", "mule")))
     for case, (X_ins, X_real) in rel_cases.items():
         auc, null95 = _separability(X_ins, X_real, 0)
         if _reported_only(case):

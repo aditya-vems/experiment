@@ -114,3 +114,26 @@ chosen sender's and a chosen receiver's habits is rarely available on IBM.
   still refused.
 Disclosed limitation: these parts' detectability numbers are reported in
 report.json; the evolution prompt states both rules.
+
+## Verification round (verifier V) and fixes, 2026-12-10
+Report: /root/review_r4/V/REPORT.md. Fixes:
+- N1 HIGH (deletion-keyed CF backdoor): every valid CF's flip must be STABLE:
+  stability = flip on a re-jittered copy (target still flagged) x mean(flip with one
+  extra random deletion at s/d, flip with one extra random local deletion); credit
+  (flip, fidelity, size, plausibility) scaled by it; same factor on both null models.
+  Verifier's exploit re-run in-process (same model, seeds 1, 2): explain 0.000 / 0.038
+  vs baseline 0.088 / 0.037 (was +0.34 / +0.49).
+- N2: sbstart audit hook refuses compile/exec (except imports), code/function
+  construction, marshal and pickle.find_class while a candidate frame is on the stack;
+  static ban of get_type_hints, ForwardRef, _eval_type, get_annotations.
+- N3: mule hop 1 replaces a past received row of the mule with the same columns;
+  hop-1 receiver check added (synthetic: 0.546 / 0.538, pass).
+- N4: scalability exponents fitted by least squares over all repetitions (simulated
+  SD 0.146 -> 0.123 at k = 1). Remaining noise is disclosed; claims rest on the
+  multi-seed final check.
+- N5/owner decision: IBM robustness is scored on Paper 1's rewiring attacks only
+  (rewire_random, rewire_search, rewire_adaptive); node_bypass (11 rows) and
+  mule_insert (hop-2 value AUC 0.51-0.63 across runs, last 0.631 > 0.6) are reported.
+- N6: flat memory readings get neutral credit only below BASE_MB + 100 MB.
+- N7: final_check no longer reuses failed results; data_ibm.md and requirements.md
+  corrected (final check is also subgraph-only; attacks are not balanced).

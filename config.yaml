@@ -48,7 +48,10 @@ prompt:
           - rewire e to v: redirect transaction e (same locality) to an
             account v within 3 hops (cost 2 = one deletion + one addition);
           - total cost at most max_edits (5).
-        Flips are re-verified in a separate process; edits that change
+        Flips are re-verified in a separate process and must be STABLE: the
+        same edits must also flip the decision on a copy of the graph with
+        re-jittered values, and with one extra random local deletion
+        (credit is scaled by this stability); edits that change
         predictions on unrelated far-away transactions are rejected; a
         random-edit null model using all edit forms is subtracted (size and
         plausibility count only for flips above the null rate); fidelity
@@ -65,9 +68,10 @@ prompt:
       * maintainability (20%): maintainability index, cyclomatic complexity,
         size (comments and docstrings are ignored);
       * robust accuracy (15%): PR-AUC retained under launderer attacks
-        (receiver rewiring incl. an adaptive attack on your model, mule
-        routing through ordinary accounts, intermediary deletion), relative
-        to clean PR-AUC (funded cover payments are reported, not scored);
+        (on the optimised IBM data: Paper 1's receiver rewiring, incl. an
+        adaptive attack on your model; mule routing, intermediary deletion
+        and funded cover payments are reported, not scored), relative to
+        clean PR-AUC;
       * clean accuracy (10%): PR-AUC on unseen later transactions;
       * speed (5%): training and explanation CPU time.
     The score is scaled down for detectors close to chance, and explanation
@@ -81,7 +85,10 @@ prompt:
     Node ids and edge order are randomly permuted on every call, so models
     must be inductive and permutation-equivariant. Keep the four public
     functions and their contracts (see the module docstring). Only torch,
-    numpy, math and small standard modules are allowed. predict() must be
+    numpy, math and small standard modules are allowed; code is never built
+    from strings at run time (exec/eval/compile, string annotations
+    evaluated as code, dataclasses/namedtuple factories are refused inside
+    the sandbox). predict() must be
     deterministic and return probabilities (0.5 = decision).
     Prefer principled ideas (better message passing on multigraphs,
     adversarial training against structural edits, inherently interpretable

@@ -36,7 +36,7 @@ import attacks as atk
 import valuespace as vs
 from valuespace import balance_violation
 from graphops import edges_touching, node_hops, relabel, unpermute
-from metrics import (KAPPA, THRESH, EditError, apply_edits, atex_plausibility, edit_cost, roc_auc,
+from metrics import (DEL_HOPS, KAPPA, THRESH, EditError, apply_edits, atex_plausibility, edit_cost, roc_auc,
                      cluster_bootstrap_ci, ece, matched_null_edits, plausibility, pr_auc,
                      random_local_edits)
 import sandbox as sbx
@@ -315,7 +315,11 @@ def evaluate_source(src: str, locked_dir: str, data: str = "ibm_dev", seed: int 
         # moved rows stay partly recognisable relationally (prepare.py
         # insertion check: IBM funding rows AUC 0.61-0.75, synthetic cover
         # rows 0.61), so a detector could earn robustness by spotting them
-        scored = {a: v for a, v in robust.items() if a not in atk.REPORTED_ONLY}
+        # IBM: scored on Paper 1's rewiring attacks only. node_bypass merges
+        # only ~11 rows there (verification N5); mule hop-2 values are
+        # borderline detectable (insertion AUC 0.51-0.63): both reported
+        excl = atk.REPORTED_ONLY + (atk.REPORTED_ONLY_IBM if data.startswith("ibm") else ())
+        scored = {a: v for a, v in robust.items() if a not in excl}
         res["robust_pr_auc"] = float(np.mean(list(scored.values())))
         res["worst_attack_pr_auc"] = float(min(scored.values()))
         # transfer/black-box attacks under Paper 1's threat model; NOT Paper 1's
@@ -477,6 +481,44 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
     # paper-style numbers are kept as *_unfiltered for transparency)
     edit_rng = np.random.default_rng(int(rng.integers(2**62)))
     raw_flip, raw_fid = [], []
+    stab_ok = []
+    # round 3 verification (N1, B3-1): a counterfactual earns credit only if
+    # its flip is STABLE. A keyed trigger (prediction dropped when the edited
+    # neighbourhood hits a secret residue of amounts, degrees, ...) flips on
+    # exactly one graph; genuine evidence removal does not depend on that.
+    # stability = [flip on a copy of the graph jittered with another salt
+    # (target still flagged there)] x mean([flip with one extra random
+    # deletion of a transaction at s or d], [... of any local transaction]).
+    # The same factor is applied to both null models.
+    ei_q = gq["edge_index"]
+    g_alt = unlabelled(vs.jitter(g, int(rng.integers(2**31))))
+    p_alt = one_shot(src, model_arr, g_alt, rng)
+
+    def _flips(graph, t, edits):
+        try:
+            h_, _, nid = apply_edits(graph, t, edits, edit_rng)
+        except EditError:
+            return 0.0
+        return float(one_shot(src, model_arr, h_, rng)[nid[t]] < THRESH)
+
+    def _stability(t, edits):
+        a = _flips(g_alt, t, edits) if p_alt[t] >= THRESH else 0.0
+        if a == 0.0:
+            return 0.0
+        s_, d_ = int(ei_q[0, t]), int(ei_q[1, t])
+        used = {int(e["e"]) for e in edits if isinstance(e, dict) and "e" in e} | {int(t)}
+        inc = np.flatnonzero((ei_q[0] == s_) | (ei_q[1] == s_) | (ei_q[0] == d_) | (ei_q[1] == d_))
+        near = node_hops(gq, [s_, d_], DEL_HOPS)
+        loc = np.flatnonzero(near[ei_q[0]] | near[ei_q[1]])
+        extra = []
+        for pool in (inc, loc):
+            pool = pool[~np.isin(pool, list(used))]
+            if len(pool) == 0:
+                extra.append(1.0)                 # nothing to perturb with
+                continue
+            e = int(edit_rng.choice(pool))
+            extra.append(_flips(gq, t, list(edits) + [{"op": "del", "e": e}]))
+        return a * float(np.mean(extra))
     for t in targets:
         p0 = p_clean[t]
         c0 = float(cal(np.array([p0]))[0])
@@ -510,11 +552,14 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
         if ok and has_add and not adds_scored:
             n_add_excluded += 1
         ok_s = ok and (adds_scored or not has_add)        # used by the score only
-        flips.append(float(ok_s))
+        st = _stability(t, proposals[t]) if ok_s else 0.0
+        if ok_s:
+            stab_ok.append(st)
+        flips.append(st)
         atex_flip.append(float(ok))
         atex_fid.append(float(p0 - p1) if ok else 0.0)
         atex_fid_cal.append(c0 - c1 if ok else 0.0)
-        fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) if ok_s else 0.0)
+        fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) * st if ok_s else 0.0)
         if ok:
             n_ed = edit_cost(proposals[t])
             atex_size.append(n_ed)
@@ -523,7 +568,7 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
             pl = plausibility(gq, h, touched)
             sizes_ok.append(n_ed); pl_ok.append(pl)
         if ok_s:
-            size_s.append(1 - (n_ed - 1) / KAPPA); pl_s.append(pl)
+            size_s.append((1 - (n_ed - 1) / KAPPA) * st); pl_s.append(pl * st)
         else:
             size_s.append(0.0); pl_s.append(0.0)
 
@@ -544,8 +589,9 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
         ok = bool(p1 < THRESH) and _collateral_ok(
             p, p_clean, new_id, mt & ~edges_touching(gq, node_hops(gq, touched, 2)))
         c0, c1 = float(cal(np.array([p_clean[t]]))[0]), float(cal(np.array([p1]))[0])
-        null_flips.append(float(ok))
-        null_fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) if ok else 0.0)
+        st = _stability(t, edits) if ok else 0.0
+        null_flips.append(st)
+        null_fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) * st if ok else 0.0)
     # round 3 (B3-1): a second null MATCHED to each proposal (same edit forms,
     # hop distances and time-proximity quartiles, random otherwise); the
     # larger of the two null rates is subtracted
@@ -565,8 +611,9 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
         ok = bool(p1 < THRESH) and _collateral_ok(
             p, p_clean, new_id, mt & ~edges_touching(gq, node_hops(gq, touched, 2)))
         c0, c1 = float(cal(np.array([p_clean[t]]))[0]), float(cal(np.array([p1]))[0])
-        m_flips.append(float(ok))
-        m_fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) if ok else 0.0)
+        st = _stability(t, edits) if ok else 0.0
+        m_flips.append(st)
+        m_fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) * st if ok else 0.0)
     v = float(np.mean(flips))
     v0_rand = float(np.mean(null_flips)) if null_flips else 0.0
     v0_match = float(np.mean(m_flips)) if m_flips else 0.0
@@ -599,6 +646,8 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
             # IBM: valid CFs with an added transaction, counted as failures
             # in the score (see adds_scored)
             "explain_add_cfs_not_scored": int(n_add_excluded),
+            # mean stability factor of the scored valid CFs (round 3 verification, N1)
+            "explain_stability": float(np.mean(stab_ok)) if stab_ok else float("nan"),
             # round 3 (C3-3): Eq. 7 exactly: mean confidence drop over ALL
             # N targets, flipped or not (no validity filter in the paper)
             "atex_fidelity": float(np.mean(raw_fid)),
@@ -718,6 +767,24 @@ def _warm_graph(g):
     return {"num_nodes": int(w["num_nodes"]), "edge_index": w["edge_index"], "edge_attr": ea}
 
 
+def _fit_exponent(E, reps):
+    """Round 3 verification (N4): least-squares k for t = a + b E^k over ALL
+    repetitions (15 points), grid over k in [0.1, 4]: less noisy than the
+    3-median solution. reps: {size index: [readings]}."""
+    x = np.concatenate([np.full(len(v), float(E[i])) for i, v in reps.items()])
+    y = np.concatenate([np.asarray(v, float) for v in reps.values()])
+    best, best_k = np.inf, float("nan")
+    for k in np.linspace(0.1, 4.0, 391):
+        A = np.column_stack([np.ones_like(x), (x / x.max()) ** k])
+        coef, *_ = np.linalg.lstsq(A, y, rcond=None)
+        if coef[1] <= 0:
+            continue
+        sse = float(np.sum((A @ coef - y) ** 2))
+        if sse < best:
+            best, best_k = sse, float(k)
+    return best_k
+
+
 def _solve_exponent(E, t):
     """k with t_i = a + b E_i^k through three points (true edge counts, so
     graphs need not be exactly 1:2:4; constant overhead a cancels). Falls
@@ -775,12 +842,14 @@ def _scalability(src, model_arr, locked_dir, ds, split, g, clean_roc, rng, salt=
     # a time that does not grow with the graph is not credible (round 2,
     # V-2: padding small graphs made the exponent <= 0): score its part 0
     monotone = t[0] < t[1] < t[2]
-    k_time = _solve_exponent(E, t) if monotone else float("nan")
+    k_time = _fit_exponent(E, {i: times[k] for i, k in enumerate(("1x", "2x", "4x"))}) \
+        if monotone else float("nan")
     # round 3 (D3-7): MARGINAL memory growth, like time: a constant block
     # allocated at load cancels out. Non-increasing readings (tiny models,
     # noise) give the neutral half of this part
     mem_monotone = m[0] < m[1] < m[2]
-    k_mem = _solve_exponent(E, m) if mem_monotone else float("nan")
+    k_mem = _fit_exponent(E, {i: mem[k] for i, k in enumerate(("1x", "2x", "4x"))}) \
+        if mem_monotone else float("nan")
     bpe = max(m[2] - BASE_MB, 0.0) * 2**20 / E[2]               # bytes per edge at 4x
     g4 = sizes["4x"]
     auc4 = pr_auc(g4["y"][g4["mask_test"]], p4[g4["mask_test"]])
@@ -789,7 +858,10 @@ def _scalability(src, model_arr, locked_dir, ds, split, g, clean_roc, rng, salt=
     # 0.56-1.47 at 5% timing noise): credit falls off gently, 1 at k <= 1,
     # 0 at k >= 2, instead of 1 at k <= 1 and 0 at k >= 1.5
     score = (0.45 * (np.clip(2.0 - k_time, 0, 1) if monotone else 0.0)
-             + 0.125 * (np.clip(2.0 - k_mem, 0, 1) if mem_monotone else 0.5)
+             # flat readings: neutral only for a small model; a flat reading
+             # well above the base is a constant block hiding growth (N6)
+             + 0.125 * (np.clip(2.0 - k_mem, 0, 1) if mem_monotone
+                        else (0.5 if m[2] < BASE_MB + 100.0 else 0.0))
              + 0.125 * np.clip((5.0 - np.log10(max(bpe, 1.0))) / 2.0, 0, 1)
              + 0.30 * np.clip((np.log10(eps) - 4) / 3, 0, 1))
     # must stay accurate at scale; compared by ROC-AUC, which does not depend

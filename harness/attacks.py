@@ -142,17 +142,30 @@ def mule_insert(g, rng, surrogate=None):
     # therefore REPLACES that payment r: r is removed, so the mule's other
     # payments are exactly those of a real ordinary sender of a row like r.
     # r is taken outside the test period, so no scored edge is removed
+    # Round 3 verification (N3): hop 1 (s -> mule) must fit the mule's
+    # RECEIVING habits too (it was separable at the mule's receiving side,
+    # AUC 0.83-0.94). The mule must also have a past received row rr with the
+    # same columns; hop 1 replaces rr, as hop 2 replaces r
     ea = g["edge_attr"]
-    sent_ok = ok[ei[0]] & ~g["mask_test"]
+    past = ~g["mask_test"]
+    sent_ok = ok[ei[0]] & past
     mules, taken, removed = [], set(), []
     for e in chosen:
-        rows = np.flatnonzero(sent_ok & np.all(ea[:, 2:] == ea[e, 2:], axis=1))
+        same = np.all(ea[:, 2:] == ea[e, 2:], axis=1)
+        rows = np.flatnonzero(sent_ok & same)
+        rec_rows = np.flatnonzero(past & same & ok[ei[1]])
+        has_rec = np.zeros(int(h["num_nodes"]), bool)
+        has_rec[ei[1, rec_rows]] = True
         snd = ei[0, rows]
-        keep_r = (snd != ei[0, e]) & (snd != ei[1, e]) & ~np.isin(snd, np.fromiter(taken, np.int64, len(taken)))
+        keep_r = (snd != ei[0, e]) & (snd != ei[1, e]) & ~np.isin(snd, np.fromiter(taken, np.int64, len(taken))) \
+            & has_rec[snd]
         if keep_r.any():
             r = int(rows[keep_r][int(rng.integers(0, int(keep_r.sum())))])
             m = int(ei[0, r])
+            rr_c = rec_rows[(ei[1, rec_rows] == m) & (rec_rows != r)]   # IBM has self-transfers
             removed.append(r)
+            if len(rr_c):
+                removed.append(int(rr_c[int(rng.integers(0, len(rr_c)))]))
         else:
             cand = np.setdiff1d(pool, np.fromiter(taken, np.int64, len(taken)))
             m = int(rng.choice(cand[(cand != ei[0, e]) & (cand != ei[1, e])]))
@@ -330,3 +343,4 @@ PAPER1 = ("rewire_random", "rewire_search", "rewire_adaptive")
 # round 3 (owner decision): reported but not in robust_score (see
 # evaluate_core: camouflage rows stay partly recognisable relationally)
 REPORTED_ONLY = ("camouflage",)
+REPORTED_ONLY_IBM = ("node_bypass", "mule_insert")      # owner decision, round 3

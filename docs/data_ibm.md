@@ -37,7 +37,9 @@ accounts (bank + account id), 18 days (2022-09-01 to 2022-09-18).
    - **Consequence:** prevalence in the loop graphs is about 0.8% (vs 0.10%)
      and patterns cut at the half boundary are incomplete. **PR-AUC on these
      subgraphs is not comparable with Paper 1** (69.4 on full Small HI).
-     Comparable numbers come only from the full-graph final check.
+     The final check uses the same subgraphs (no full-graph run exists): all
+     IBM numbers are subgraph results, not comparable with Paper 1 (round 3,
+     C3-9).
 4. **Pattern ids.** From `HI-Small_Patterns.txt`. All 2,554 annotated
    transactions before the cut match a transaction exactly (timestamp, both
    accounts, amount paid, format). The other 1,968 illicit transactions carry

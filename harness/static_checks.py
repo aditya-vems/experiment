@@ -13,7 +13,7 @@ from radon.complexity import cc_visit
 from radon.metrics import mi_visit
 from radon.raw import analyze
 
-ALLOWED_IMPORTS = {"torch", "numpy", "math", "typing", "dataclasses", "collections",
+ALLOWED_IMPORTS = {"torch", "numpy", "math", "typing", "collections",
                    "functools", "itertools", "heapq", "time", "io", "__future__"}
 BANNED_NAMES = {"eval", "exec", "compile", "__import__", "open", "globals", "locals",
                 "vars", "getattr", "setattr", "delattr", "breakpoint", "input", "memoryview"}
@@ -26,6 +26,12 @@ BANNED_ATTRS = {"__dict__", "__class__", "__globals__", "__code__", "__subclasse
                 "pickle", "_pickle", "Unpickler", "pickle_module", "marshal", "package",
                 "jit", "CompilationUnit", "load_inline", "NpzFile", "read_array",
                 "__wrapped__", "__closure__", "__defaults__", "__kwdefaults__",
+                # round 3 verification (N2): string annotations evaluated as code
+                "get_type_hints", "ForwardRef", "_eval_type", "get_annotations",
+                # the sandbox audit hook trusts import-system frames: no direct
+                # access to the import machinery
+                "__loader__", "__spec__", "source_to_code", "get_code", "exec_module",
+                "_bootstrap", "_bootstrap_external", "_call_with_frames_removed",
                 # round 3 (C3-1): the harness fixes one compute thread
                 "set_num_threads", "set_num_interop_threads",
                 # round 3 (B3-2): no TorchScript/op-registry route around the policy
@@ -36,7 +42,7 @@ REQUIRED_FUNCS = ("build_and_train", "load", "predict", "explain")
 # Round 2 (A4): `from torch.serialization import os` passed the old check.
 # A from-import must name an allowed MODULE exactly, and no imported name may
 # be banned, private or '*'. (The OS sandbox remains the real guarantee.)
-ALLOWED_FROM_MODULES = {"__future__", "typing", "dataclasses", "collections", "functools",
+ALLOWED_FROM_MODULES = {"__future__", "typing", "collections", "functools",
                         "itertools", "heapq", "math", "time", "torch", "torch.nn",
                         "torch.nn.functional", "torch.optim", "torch.optim.lr_scheduler",
                         "numpy"}

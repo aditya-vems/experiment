@@ -77,7 +77,9 @@ def main():
     with open(LEDGER) as f:
         for line in f:
             e = json.loads(line)
-            if e.get("event") == "final_check" and e.get("manifest_sha256") == man:
+            # failed evaluations are NOT reused: they are retried (verification N7)
+            if e.get("event") == "final_check" and e.get("manifest_sha256") == man \
+                    and not (e.get("metrics") or {}).get("error"):
                 done[(e["program_sha256"], e["split"], e["seed"], e.get("n_targets"))] = e["metrics"]
     results = {}
     for sha, src, kind in progs:
