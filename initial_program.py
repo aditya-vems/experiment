@@ -2,6 +2,10 @@
 
 Contract (enforced by the evaluator):
   build_and_train(train_graph, val_graph, budget_s) -> bytes
+        budget_s: CPU seconds for the whole call, all threads together, as
+        measured by time.process_time(); the evaluator kills training at
+        1.25 x budget_s + 30. Random seeds are set by the evaluator before the
+        call (do not reseed: training is repeated with different seeds).
         train_graph: transactions with t < 0.6, all labelled (y)
         val_graph:   transactions with t < 0.8, labelled (y), mask_val marks
                      the validation period; test transactions are never given
@@ -9,15 +13,17 @@ Contract (enforced by the evaluator):
   predict(model, graph) -> float32[num_edges] calibrated P(illicit); 0.5 = decision
   explain(model, graph, edge_id, max_edits) -> list of edits that flip edge_id
         edits (local to the target t = s->d; at most max_edits):
-          {"op":"del","e":i}          i touches an account within 1 hop of s or d
-          {"op":"rewire","e":i,"v":a} same locality; a within 2 hops of s or d
-          {"op":"add","u":a,"v":b}    one end is s or d, other within 2 hops;
+          {"op":"del","e":i}          i touches an account within 2 hops of s or d
+          {"op":"rewire","e":i,"v":a} same locality; a within 3 hops of s or d
+          {"op":"add","u":a,"v":b}    one end is s or d, other within 3 hops;
                                       the evaluator chooses the new edge's features
+        cost: del 1, add 1, rewire 2; total cost <= max_edits
 graph: dict(num_nodes, edge_index int64[2,E], edge_attr float32[E,D]).
   D depends on the dataset (synthetic 5, IBM AML 10). Column 0 is the z-scored
   log amount, column 1 the timestamp in [0,1]; the remaining columns are
   categorical indicators (payment format; for IBM also a cross-currency flag).
-  The same program is scored on both datasets; its score is the mean.
+  Evolution scores the program on IBM AML; the final check also reports the
+  synthetic benchmark.
 Node ids and edge order are randomly permuted on every call: models must be
 inductive and permutation-equivariant (no node-id features).
 Only torch, numpy and the standard numeric modules may be imported.
@@ -87,8 +93,7 @@ def _tensors(g):
 
 
 def build_and_train(train_graph, val_graph, budget_s):
-    t0 = time.time()
-    torch.manual_seed(0)
+    t0 = time.process_time()
     ei, ea, n = _tensors(train_graph)
     y = torch.as_tensor(train_graph["y"], dtype=torch.float32)
     vei, vea, vn = _tensors(val_graph)
@@ -100,7 +105,7 @@ def build_and_train(train_graph, val_graph, budget_s):
     lossf = nn.BCEWithLogitsLoss(pos_weight=pos_w)
     best, best_state = -1.0, None
     for epoch in range(400):
-        if time.time() - t0 > 0.8 * budget_s:
+        if time.process_time() - t0 > 0.8 * budget_s:
             break
         model.train()
         opt.zero_grad()

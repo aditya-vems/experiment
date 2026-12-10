@@ -37,6 +37,18 @@ SECRETS = os.environ.get("AML_SECRETS_DIR", "/root/.secrets")
 LEDGER_HEAD = os.path.join(SECRETS, "ledger_head.json")
 HMAC_KEY = os.path.join(SECRETS, "ledger_hmac_key")
 RUNTIME_TREES = ["/opt/py", "/home/claude/venv/lib/python3.12/site-packages"]
+HALT_FILE = os.path.join(LOCKED, "HALT")
+# The evaluator process must never read or write bytecode next to sources:
+# run_chunk.sh sets PYTHONDONTWRITEBYTECODE=1 and a private, freshly wiped
+# PYTHONPYCACHEPREFIX, so stale or planted .pyc files in the shared venv are
+# never loaded. Fingerprints therefore exclude __pycache__/ and *.pyc.
+PYCACHE_PREFIX = "/var/lib/evo_pycache"
+EVAL_DEADLINE_S = 2000.0       # below config.yaml evaluator.timeout (2400)
+FEATURE_KEYS = ("explain_score", "robust_pr_auc")
+
+
+class IntegrityError(RuntimeError):
+    """Harness, data, runtime or ledger no longer match the seal: stop the run."""
 
 
 def sha256_file(path: str) -> str:
@@ -49,9 +61,10 @@ def sha256_file(path: str) -> str:
 
 def _tree_files(root):
     for d, dirs, files in os.walk(root):
-        dirs.sort()
+        dirs[:] = sorted(x for x in dirs if x != "__pycache__")
         for name in sorted(files):
-            yield os.path.join(d, name)
+            if not name.endswith((".pyc", ".pyo")):
+                yield os.path.join(d, name)
 
 
 def tree_fingerprint(root: str) -> str:
@@ -81,22 +94,53 @@ def harness_file_set() -> list[str]:
     return out
 
 
+def interpreter_record() -> dict:
+    exe = os.path.realpath(sys.executable)
+    return {"executable": exe, "sha256": sha256_file(exe), "version": sys.version}
+
+
+def check_process_flags() -> None:
+    if not sys.flags.dont_write_bytecode or sys.pycache_prefix != PYCACHE_PREFIX:
+        raise IntegrityError("INTEGRITY FAILURE: evaluator must run with PYTHONDONTWRITEBYTECODE=1 "
+                             f"and PYTHONPYCACHEPREFIX={PYCACHE_PREFIX} (use run_chunk.sh)")
+    if SECRETS != "/root/.secrets" and not os.environ.get("AML_REVIEW_COPY"):
+        raise IntegrityError("INTEGRITY FAILURE: AML_SECRETS_DIR override outside a review copy")
+
+
 def verify_manifest(full: bool = False) -> str:
+    try:
+        return _verify_manifest(full)
+    except IntegrityError:
+        raise
+    except Exception as e:                      # missing file, unreadable manifest, ...
+        raise IntegrityError(f"INTEGRITY FAILURE: {type(e).__name__}: {e}") from e
+
+
+def _verify_manifest(full: bool) -> str:
+    if os.path.exists(HALT_FILE):
+        raise IntegrityError("INTEGRITY FAILURE: run halted earlier (locked/HALT present)")
     with open(MANIFEST) as f:
         man = json.load(f)
+    rec = man.get("interpreter")
+    if rec is None or interpreter_record() != rec:
+        raise IntegrityError("INTEGRITY FAILURE: evaluator interpreter differs from the sealed one")
     for rel, digest in man["files"].items():
         path = rel if os.path.isabs(rel) else os.path.join(ROOT, rel)
         if sha256_file(path) != digest:
-            raise RuntimeError(f"INTEGRITY FAILURE: {rel} changed since sealing")
+            raise IntegrityError(f"INTEGRITY FAILURE: {rel} changed since sealing")
     sealed_harness = sorted(k for k in man["files"] if k.startswith("harness/"))
     if harness_file_set() != sealed_harness:
         extra = set(harness_file_set()) ^ set(sealed_harness)
-        raise RuntimeError(f"INTEGRITY FAILURE: harness file set changed: {sorted(extra)}")
+        raise IntegrityError(f"INTEGRITY FAILURE: harness file set changed: {sorted(extra)}")
     for root, rec in man.get("runtime", {}).items():
         if tree_fingerprint(root) != rec["fingerprint"]:
-            raise RuntimeError(f"INTEGRITY FAILURE: runtime tree {root} changed since sealing")
+            raise IntegrityError(f"INTEGRITY FAILURE: runtime tree {root} changed since sealing")
         if full and tree_content_digest(root) != rec["content"]:
-            raise RuntimeError(f"INTEGRITY FAILURE: runtime content {root} changed since sealing")
+            raise IntegrityError(f"INTEGRITY FAILURE: runtime content {root} changed since sealing")
+    if HARNESS not in sys.path:
+        sys.path.insert(0, HARNESS)
+    import runtime_image                      # sealed file, hashed above
+    runtime_image.verify(man["runtime_image"])   # sandbox image: mounted ro, full digest
     return hashlib.sha256(json.dumps(man, sort_keys=True).encode()).hexdigest()
 
 
@@ -137,8 +181,10 @@ def append_ledger(entry: dict) -> None:
                 with open(LEDGER_HEAD) as hf:
                     head = json.load(hf)
                 if head["head"] != prev:
-                    raise RuntimeError("LEDGER INTEGRITY FAILURE: head mismatch (truncated/rewritten?)")
+                    raise IntegrityError("LEDGER INTEGRITY FAILURE: head mismatch (truncated/rewritten?)")
                 count = head["count"]
+            elif last is not None:
+                raise IntegrityError("LEDGER INTEGRITY FAILURE: ledger has entries but no head pointer")
             entry["prev_hash"] = prev
             body = json.dumps(entry, sort_keys=True)
             entry["entry_hash"] = entry_mac(prev, body)
@@ -155,22 +201,74 @@ def append_ledger(entry: dict) -> None:
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def evaluate(program_path: str) -> dict:
-    entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "program_path": program_path}
+def _halt(reason: str) -> None:
+    """Record the integrity failure and stop the whole OpenEvolve process: a
+    tampered harness must never keep producing scores (not even zeros)."""
+    try:
+        with open(HALT_FILE, "w") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M:%S") + " " + reason + "\n")
+        os.chmod(HALT_FILE, 0o600)
+    except Exception:
+        pass
+    try:
+        append_ledger({"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": "halt", "reason": reason})
+    except Exception:
+        pass
+    sys.stderr.write("EVALUATOR HALT: " + reason + "\n")
+    sys.stderr.flush()
+    os._exit(70)
+
+
+def _as_result(metrics: dict):
+    clean = {k: float(v) for k, v in metrics.items()
+             if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
+    if not math.isfinite(float(metrics.get("combined_score", float("nan")))):
+        clean["combined_score"] = 0.0
+    for k in FEATURE_KEYS:                      # MAP-Elites needs them even on failure
+        clean.setdefault(k, 0.0)
+    clean.setdefault("combined_score", 0.0)
+    arts = {}
+    if "error" in metrics:
+        arts["error"] = str(metrics["error"])[:2000]
+    if "trace" in metrics:
+        arts["trace"] = str(metrics["trace"])[-2000:]
+    arts["summary"] = ", ".join(f"{k}={clean[k]:.4g}" for k in sorted(clean) if "/" not in k)[:4000]
+    try:
+        from openevolve.evaluation_result import EvaluationResult
+    except ImportError:
+        return clean
+    return EvaluationResult(metrics=clean, artifacts=arts)
+
+
+def evaluate(program_path: str):
+    entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "program_path": program_path,
+             "secrets_dir": SECRETS}
+    try:
+        check_process_flags()
+        entry["manifest_sha256"] = verify_manifest()       # before importing harness code
+    except IntegrityError as e:
+        _halt(str(e))
     try:
         with open(program_path) as f:
             src = f.read()
         entry["program_sha256"] = hashlib.sha256(src.encode()).hexdigest()
         entry["source"] = src
-        entry["manifest_sha256"] = verify_manifest()       # before importing harness code
         if HARNESS not in sys.path:
             sys.path.insert(0, HARNESS)
         from evaluate_core import evaluate_all
-        metrics = evaluate_all(src, LOCKED, "dev")
+        metrics = evaluate_all(src, LOCKED, "dev", deadline_s=EVAL_DEADLINE_S)
+    except IntegrityError as e:
+        _halt(str(e))
     except Exception as e:
         metrics = {"combined_score": 0.0, "error": f"{type(e).__name__}: {e}",
                    "trace": traceback.format_exc()[-1500:]}
+    c = metrics.get("combined_score")
+    if not isinstance(c, (int, float)) or not math.isfinite(c):
+        metrics["error"] = (metrics.get("error", "") + "; non-finite combined_score").lstrip("; ")
+        metrics["combined_score"] = 0.0
     entry["metrics"] = metrics
-    append_ledger(entry)
-    return {k: float(v) for k, v in metrics.items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
+    try:
+        append_ledger(entry)
+    except IntegrityError as e:
+        _halt(str(e))
+    return _as_result(metrics)

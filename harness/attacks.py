@@ -14,22 +14,26 @@ Paper-1 attacks (receiver rewiring, nothing added or removed):
                   edges are rewired per probe, so each edge's effect is
                   measured without all other edges perturbed at once
 Extended stress tests (outside Paper 1's threat model, reported separately):
-  mule_insert     u->v becomes u->m->v through a new account; second hop pays a
-                  small fee and happens a random short time later
+  mule_insert     u->v becomes u->m->v through an existing ordinary account m;
+                  second hop pays a small fee and happens a short time later
   node_bypass     a criminal intermediary is skipped: u->m, m->v of the same
                   pattern collapse into one u->v transfer
   camouflage      criminal senders add cover payments to popular accounts, with
-                  amounts, formats and times drawn like licit traffic
+                  amounts, formats and times drawn like licit traffic; each is
+                  funded by an incoming payment of a similar amount (x0.8-1.25)
 Attack graphs are precomputed once against a fixed reference surrogate
 (transfer setting) and stored in locked/; `rewire_adaptive` (evaluate_core)
 additionally queries the candidate itself. All fingerprints that review found
-(new node ids, exact copied amounts/timestamps) are removed: ids are permuted
-per query and every new value is freshly drawn.
+(new node ids, exact copied amounts/timestamps, off-grid times and
+non-cent amounts) are removed: ids are permuted per query and every new
+value is drawn on the data's support (harness/valuespace.py).
 """
 
 from __future__ import annotations
 
 import numpy as np
+
+import valuespace as vs
 
 RHO = 0.3                     # fraction of illicit test edges the attacker may touch
 
@@ -49,7 +53,8 @@ def _budget(g):
 
 def _copy(g):
     return {"num_nodes": int(g["num_nodes"]), "edge_index": g["edge_index"].copy(),
-            "edge_attr": g["edge_attr"].copy()}
+            "edge_attr": g["edge_attr"].copy(),
+            "amt_mu": g["amt_mu"], "amt_sd": g["amt_sd"], "t_step": g["t_step"]}
 
 
 def _identity(g):
@@ -58,12 +63,11 @@ def _identity(g):
 
 
 def _licit_like_attr(g, rng, n, ts):
-    """Feature rows drawn from the licit marginal: amount, format; given times."""
-    licit = np.flatnonzero(g["y"] == 0)
-    rows = g["edge_attr"][rng.choice(licit, size=n)].copy()
-    rows[:, 0] += rng.normal(0, 0.05, size=n)          # fresh amount, not a copy
-    rows[:, 1] = np.clip(ts, 0.0, 1.0)
-    return rows.astype(np.float32)
+    """Feature rows like licit traffic, on the data's value support (cents,
+    time grid): amount from the same-period (test) licit marginal, given times."""
+    licit = np.flatnonzero((g["y"] == 0) & g["mask_test"])
+    z, _ = vs.sample_amount_features(g, rng, n, licit)
+    return vs.new_rows(g, rng, ts, ref_rows=licit, z=z)
 
 
 def _random_rewire(g, rng, chosen, crim):
@@ -114,16 +118,27 @@ def mule_insert(g, rng, surrogate=None):
     elig, k = _eligible(g), _budget(g)
     chosen = rng.choice(elig, size=min(k, len(elig)), replace=False)
     h = _copy(g)
-    n0, E = h["num_nodes"], h["edge_index"].shape[1]
+    E = h["edge_index"].shape[1]
     if len(chosen) == 0:
         return (h, *_identity(g))
-    mules = n0 + np.arange(len(chosen))
+    # round 2 (B-F6): a brand-new account with exactly one payment in and one
+    # out was trivially recognisable. Mules are now EXISTING ordinary accounts
+    # (2-50 past transactions, not criminal), one per inserted hop
+    ei = g["edge_index"]
+    deg = np.bincount(ei[0], minlength=h["num_nodes"]) + np.bincount(ei[1], minlength=h["num_nodes"])
+    ok = (deg >= 2) & (deg <= 50)
+    ok[criminal_accounts(g)] = False
+    pool = np.flatnonzero(ok)
+    mules = rng.choice(pool, size=len(chosen), replace=False)
     dst = h["edge_index"][1, chosen].copy()
+    assert not np.any((mules == dst) | (mules == ei[0, chosen]))   # mules are never criminal
     h["edge_index"][1, chosen] = mules                     # first hop keeps the edge id
-    hop2 = h["edge_attr"][chosen].copy()
-    hop2[:, 0] += np.log(rng.uniform(0.97, 0.995, size=len(chosen))) / 1.0
-    hop2[:, 1] = np.clip(hop2[:, 1] + rng.uniform(0.001, 0.03, size=len(chosen)), 0, 1)
-    h["num_nodes"] = n0 + len(chosen)
+    hop2 = h["edge_attr"][chosen].copy()                     # same format/currency columns
+    # the mule forwards the money minus a 0.5-3% fee (balance kept up to the
+    # fee), a short random time later; values on the data support
+    raw = vs.raw_amount(g, hop2[:, 0]) * rng.uniform(0.97, 0.995, size=len(chosen))
+    hop2[:, 0] = vs.amount_feature(g, raw)
+    hop2[:, 1] = vs.snap_time(g, hop2[:, 1] + rng.uniform(0.001, 0.03, size=len(chosen)))
     h["edge_index"] = np.concatenate([h["edge_index"], np.stack([mules, dst])], 1)
     h["edge_attr"] = np.concatenate([h["edge_attr"], hop2.astype(np.float32)], 0)
     idx_a, idx_b = _identity(g)
@@ -176,20 +191,63 @@ def node_bypass(g, rng, surrogate=None):
 
 
 def camouflage(g, rng, surrogate=None, per_edge=3):
+    """Cover traffic around each chosen laundering edge: the sending account
+    makes `per_edge` ordinary-looking payments and receives matching funding
+    payments, so its own flow is kept roughly balanced.
+
+    Round 3: inserted rows with synthetic values were detectable on IBM
+    (prepare.py insertion check, AUC 0.90-0.95): most IBM amounts belong to
+    recurring series whose exact repeat count (7, 10, ...) a new row cannot
+    reproduce. The cover and funding payments are therefore REAL licit
+    transactions of the same period, transplanted: a cover payment u -> d
+    (time within +-0.02 of the laundering edge) becomes s -> d; a funding
+    payment f -> w (shortly before it, amount within x0.8-1.25 of the cover
+    payment when possible) becomes f -> s. Every value row is a real one,
+    unchanged, so no value or repeat statistic differs; edge count and order
+    are unchanged. The licit senders/receivers u and w lose that payment
+    (a disclosed side effect on licit accounts only)."""
     ei = g["edge_index"]
     elig, k = _eligible(g), _budget(g)
     chosen = rng.choice(elig, size=min(k, len(elig)), replace=False)
     h = _copy(g)
     if len(chosen) == 0:
         return (h, *_identity(g))
-    indeg = np.bincount(ei[1], minlength=g["num_nodes"]).astype(float) + 1.0
-    src = np.repeat(ei[0, chosen], per_edge)
-    dst = rng.choice(g["num_nodes"], size=len(src), p=indeg / indeg.sum())
-    ok = dst != src
-    ts = np.repeat(g["edge_attr"][chosen, 1], per_edge) + rng.uniform(-0.02, 0.02, size=len(src))
-    attr = _licit_like_attr(g, rng, len(src), ts)
-    h["edge_index"] = np.concatenate([ei, np.stack([src[ok], dst[ok]])], 1)
-    h["edge_attr"] = np.concatenate([g["edge_attr"], attr[ok]], 0)
+    ea = g["edge_attr"]
+    crim = np.zeros(int(g["num_nodes"]), bool)
+    crim[criminal_accounts(g)] = True
+    licit = np.flatnonzero((g["y"] == 0) & g["mask_test"] & ~crim[ei[0]] & ~crim[ei[1]])
+    lt = ea[licit, 1].astype(np.float64)
+    order = np.argsort(lt); licit, lt = licit[order], lt[order]
+    amt = vs.raw_amount(g, ea[licit, 0])
+    used = np.zeros(ei.shape[1], bool)
+    new_ei = h["edge_index"]
+
+    def pick(lo, hi, s, side, target=None):
+        i0, i1 = np.searchsorted(lt, lo), np.searchsorted(lt, hi, side="right")
+        idx = np.arange(i0, i1)
+        idx = idx[~used[licit[idx]] & (ei[0, licit[idx]] != s) & (ei[1, licit[idx]] != s)]
+        if len(idx) == 0:
+            return None
+        if target is not None:
+            w = idx[(amt[idx] >= 0.8 * target) & (amt[idx] <= 1.25 * target)]
+            if len(w):
+                idx = w
+            else:
+                idx = idx[[int(np.argmin(np.abs(np.log(amt[idx] + 1) - np.log(target + 1))))]]
+        e = int(licit[idx[int(rng.integers(0, len(idx)))]])
+        used[e] = True
+        return e
+
+    for e in chosen:
+        s, t = int(ei[0, e]), float(ea[e, 1])
+        for _ in range(per_edge):
+            c = pick(t - 0.02, t + 0.02, s, 0)
+            if c is None:
+                break
+            f = pick(t - 0.03, t, s, 1, target=float(vs.raw_amount(g, ea[[c], 0])[0]))
+            new_ei[0, c] = s                      # cover: s pays the real receiver
+            if f is not None:
+                new_ei[1, f] = s                  # funding: a real payer pays s
     return (h, *_identity(g))
 
 

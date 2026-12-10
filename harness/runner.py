@@ -30,9 +30,20 @@ os.dup2(devnull, 0)
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
+import random  # noqa: E402
+
 torch.set_num_threads(2)
-torch.manual_seed(0)
-np.random.seed(0)
+
+
+def _seed(seed):
+    """The HARNESS chooses every random seed (round 2, H2): training runs are
+    repeated with different seeds to measure training variance."""
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
+    torch.manual_seed(seed)
+
+
+_seed(0)
 
 
 def reply(msg, arrays=None):
@@ -63,6 +74,7 @@ def main():
                 va = {"num_nodes": n, "edge_index": arr["va_edge_index"],
                       "edge_attr": arr["va_edge_attr"], "y": arr["va_y"],
                       "mask_val": arr["va_mask"]}
+                _seed(int(msg["seed"]))
                 blob = cand.build_and_train(tr, va, float(msg["budget_s"]))
                 if not isinstance(blob, (bytes, bytearray)):
                     raise TypeError("build_and_train must return bytes")

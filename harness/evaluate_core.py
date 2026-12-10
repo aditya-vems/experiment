@@ -24,6 +24,7 @@ Every query graph is independently relabelled (node ids + edge order).
 from __future__ import annotations
 
 import hashlib
+import secrets
 import io
 import os
 import time
@@ -32,17 +33,23 @@ import tokenize
 import numpy as np
 
 import attacks as atk
+import valuespace as vs
+from valuespace import balance_violation
 from graphops import edges_touching, node_hops, relabel, unpermute
-from metrics import (KAPPA, THRESH, EditError, apply_edits, atex_plausibility,
+from metrics import (KAPPA, THRESH, EditError, apply_edits, atex_plausibility, edit_cost, roc_auc,
                      cluster_bootstrap_ci, ece, plausibility, pr_auc, random_local_edits)
-from sandbox import Sandbox, SandboxError, graph_arrays, train_arrays
+import sandbox as sbx
+from sandbox import DeadlineExceeded, Sandbox, SandboxError, graph_arrays, train_arrays
 from static_checks import maintainability, policy_violations
 
-TRAIN_BUDGET_S = 120.0
-TRAIN_TIMEOUT_S = 200.0
+TRAIN_BUDGET_S = 200.0         # CPU seconds of the whole training process
+                               # (time.process_time() inside the sandbox; all threads)
+TRAIN_CPU_LIMIT_S = 1.25 * TRAIN_BUDGET_S + 30   # enforced from the cgroup
+TRAIN_TIMEOUT_S = 400.0        # wall-clock safety net only
+GATE_LIFT = 3.0                # detection factor reaches 1 at 3x the base rate
 PREDICT_TIMEOUT_S = 60.0
 EXPLAIN_TIMEOUT_S = 20.0
-N_TARGETS = 16
+N_TARGETS = 32                 # 128 in the final check
 N_NULL = 8
 ADAPTIVE_TRIES = 4
 COLLATERAL_MAX = 0.02          # mean |dp| allowed on far-away test edges
@@ -51,6 +58,13 @@ SEED = 20261209                # fixed harness seed (relabelling, targets, nulls
 
 WEIGHTS = {"explain_score": 0.30, "scal_score": 0.20, "maint_score": 0.20,
            "robust_score": 0.15, "clean_pr_auc": 0.10, "speed_score": 0.05}
+
+
+# Relabelling (node ids, edge order) uses a SECRET generator, re-seeded from
+# the OS for every evaluation: candidates cannot regenerate the permutations
+# from the (fixed, public) harness SEED (round 2, V-5). Harness choices
+# (targets, attacks, null edits) stay reproducible from SEED.
+_QRNG = [np.random.default_rng(secrets.randbits(128))]
 
 
 def load_npz(path):
@@ -65,8 +79,12 @@ def load_graph(path):
 
 
 def unlabelled(g):
+    """Query view of a graph: structure + features, no labels. The value-space
+    scalars (valuespace.py) stay for the harness; graph_arrays() never sends
+    them to a candidate."""
     return {"num_nodes": int(g["num_nodes"]), "edge_index": g["edge_index"],
-            "edge_attr": g["edge_attr"]}
+            "edge_attr": g["edge_attr"],
+            "amt_mu": g["amt_mu"], "amt_sd": g["amt_sd"], "t_step": g["t_step"]}
 
 
 def _fail(reason, **extra):
@@ -91,7 +109,7 @@ class Fresh:
             raise SandboxError(f"load failed: {str(r.get('error'))[:200]}")
 
     def predict(self, g):
-        gp, eperm, _ = relabel(g, self.rng)
+        gp, eperm, _ = relabel(g, _QRNG[0])
         msg, arrs = graph_arrays(gp)
         r, out = self.sb.call({"cmd": "predict", **msg}, arrs, timeout=PREDICT_TIMEOUT_S)
         if not r.get("ok"):
@@ -131,33 +149,77 @@ def strip_comments(src: str) -> str:
         return src
 
 
-DATASETS = ("syn", "ibm")
-GATE_FACTOR = 3.0              # clean PR-AUC must exceed 3x the test base rate
+DATASETS = ("syn", "ibm")      # both are evaluated in the final check
+OPT_DATASETS = ("ibm",)        # optimised during evolution (round 2: C-H4 shows a
+                               # label-free shortcut on syn; it stays a reported benchmark)
+TRAIN_SEED = 1                 # harness-chosen training seed during evolution
+FINAL_SEEDS = (101, 102, 103, 104, 105)
 
 
-def evaluate_all(src: str, locked_dir: str, split: str = "dev") -> dict:
-    """Score on both benchmarks; the optimised score is their mean. Per-dataset
-    metrics are kept under 'syn/...' and 'ibm/...'; unprefixed keys are means."""
+def evaluate_all(src: str, locked_dir: str, split: str = "dev", deadline_s: float | None = None,
+                 datasets=OPT_DATASETS, seed: int = TRAIN_SEED, n_targets: int = N_TARGETS) -> dict:
+    """Score on the given benchmarks; the optimised score is their mean.
+    Per-dataset metrics are kept under '<ds>/...'; unprefixed keys are means
+    over datasets (only finite values). If the whole evaluation exceeds
+    deadline_s, the result is a failure with score 0 (never a partial score)."""
     out, per = {}, {}
-    for ds in DATASETS:
-        per[ds] = evaluate_source(src, locked_dir, f"{ds}_{split}")
+    sbx.set_deadline(deadline_s)
+    try:
+        for ds in datasets:
+            per[ds] = evaluate_source(src, locked_dir, f"{ds}_{split}", seed=seed, n_targets=n_targets)
+            if sbx.deadline_passed():
+                raise DeadlineExceeded("evaluation deadline passed")
+    except DeadlineExceeded as e:
+        return _fail(f"timeout: {e} (limit {deadline_s}s)", timeout=1,
+                     program_sha256=hashlib.sha256(src.encode()).hexdigest())
+    finally:
+        sbx.set_deadline(None)
+        sbx.close_all()
+    for ds in datasets:
         for k, v in per[ds].items():
             out[f"{ds}/{k}"] = v
-    for k in set(per["syn"]) & set(per["ibm"]):
-        a, b = per["syn"][k], per["ibm"][k]
-        if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b)):
-            out[k] = float((a + b) / 2)
-    out["combined_score"] = float(np.mean([per[d]["combined_score"] for d in DATASETS]))
-    errs = [f"{d}: {per[d]['error']}" for d in DATASETS if "error" in per[d]]
+    for k in set.intersection(*(set(per[d]) for d in datasets)):
+        vals = [per[d][k] for d in datasets]
+        if all(isinstance(x, (int, float)) and not isinstance(x, bool) and np.isfinite(x) for x in vals):
+            out[k] = float(np.mean(vals))
+    out["combined_score"] = float(np.mean([per[d]["combined_score"] for d in datasets]))
+    errs = [f"{d}: {per[d]['error']}" for d in datasets if "error" in per[d]]
     if errs:
         out["error"] = "; ".join(errs)
     out["program_sha256"] = hashlib.sha256(src.encode()).hexdigest()
+    out["train_seed"] = seed
     return out
 
 
-def evaluate_source(src: str, locked_dir: str, data: str = "syn_dev") -> dict:
+def _salts(seed):
+    h = hashlib.sha256(f"aml-jitter-{SEED}-{seed}".encode()).digest()
+    return int.from_bytes(h[:4], "little"), int.from_bytes(h[4:8], "little")
+
+
+def _platt(p, y):
+    """Harness-side calibration (round 2, C-H3): logistic fit of y on logit(p)
+    over the validation period. Returns a function mapping p -> calibrated p.
+    A candidate that sharpens or flattens its outputs gets the same
+    calibrated probabilities, so fidelity cannot be bought by squashing."""
+    from sklearn.linear_model import LogisticRegression
+    z = np.log(np.clip(p, 1e-6, 1 - 1e-6) / np.clip(1 - p, 1e-6, 1)).reshape(-1, 1)
+    if y.sum() == 0 or y.sum() == len(y):
+        return lambda q: q
+    lr = LogisticRegression(C=1e6, max_iter=1000).fit(z, y)
+    a, b = float(lr.coef_[0, 0]), float(lr.intercept_[0])
+
+    def f(q):
+        zq = np.log(np.clip(q, 1e-6, 1 - 1e-6) / np.clip(1 - q, 1e-6, 1))
+        return 1.0 / (1.0 + np.exp(-(a * zq + b)))
+    f.coef = (a, b)
+    return f
+
+
+def evaluate_source(src: str, locked_dir: str, data: str = "ibm_dev", seed: int = TRAIN_SEED,
+                    n_targets: int = N_TARGETS) -> dict:
     t_start = time.time()
-    ds = data.split("_")[0]
+    _QRNG[0] = np.random.default_rng(secrets.randbits(128))
+    ds, split = data.split("_", 1)
     rng = np.random.default_rng(SEED)
     res = {"program_sha256": hashlib.sha256(src.encode()).hexdigest()}
 
@@ -166,17 +228,22 @@ def evaluate_source(src: str, locked_dir: str, data: str = "syn_dev") -> dict:
         return _fail("policy violation: " + "; ".join(bad[:8]), **res)
     res.update(maintainability(strip_comments(src)))
 
-    g = load_graph(os.path.join(locked_dir, f"{data}.npz"))
+    g0 = load_graph(os.path.join(locked_dir, f"{data}.npz"))
     att = load_npz(os.path.join(locked_dir, f"attacks_{data}.npz"))
+    # every transaction's values are jittered per evaluation (valuespace.jitter);
+    # training and queries use different salts, so no query row equals a
+    # training row exactly (round 2, B-F2/F3)
+    salt_train, salt_eval = _salts(seed)
+    g = vs.jitter(g0, salt_eval)
     mt = g["mask_test"]
     yt = g["y"][mt]
 
-    # 1. train ------------------------------------------------------------------
-    msg, arrs = train_arrays(g)
+    # 1. train: CPU-time budget (not wall clock, round 2 C1), harness seed ----------
+    msg, arrs = train_arrays(vs.jitter(g0, salt_train), _QRNG[0])
     with Sandbox(src, "train") as sb:
         try:
-            r, out = sb.call({"cmd": "train", "budget_s": TRAIN_BUDGET_S, **msg}, arrs,
-                             timeout=TRAIN_TIMEOUT_S)
+            r, out = sb.call({"cmd": "train", "budget_s": TRAIN_BUDGET_S, "seed": int(seed), **msg},
+                             arrs, timeout=TRAIN_TIMEOUT_S, cpu_limit=TRAIN_CPU_LIMIT_S)
         except SandboxError as e:
             return _fail(f"train: {e}", **res)
         res["train_cpu_s"] = sb.cpu_seconds()
@@ -202,19 +269,26 @@ def evaluate_source(src: str, locked_dir: str, data: str = "syn_dev") -> dict:
         if res["nondeterminism"] > 1e-3:
             return _fail("predict() is not deterministic / permutation-equivariant", **res)
         res["clean_pr_auc"] = pr_auc(yt, p_clean[mt])
+        res["clean_roc_auc"] = roc_auc(yt, p_clean[mt])
         lo, hi = cluster_bootstrap_ci(yt, p_clean[mt], g["pattern_id"][mt])
         res["clean_pr_auc_ci_lo"], res["clean_pr_auc_ci_hi"] = lo, hi
         res["ece"] = ece(yt, p_clean[mt])
         res["test_flagged"] = int((p_clean[mt] >= THRESH).sum())
+        res["test_base_rate"] = float(yt.mean())
+        res["clean_lift"] = res["clean_pr_auc"] / max(res["test_base_rate"], 1e-9)
+        mv = g["mask_val"]
+        cal = _platt(p_clean[mv], g["y"][mv])
+        res["calib_a"], res["calib_b"] = getattr(cal, "coef", (1.0, 0.0))
 
         # 3. attacks: one fresh process per attacked graph -------------------------
         robust = {}
         for name in atk.PRECOMPUTED:
             vals = []
-            for seed in (11, 12, 13):
-                k = f"{name}__{seed}__"
-                h = {"num_nodes": int(att[k + "num_nodes"]), "edge_index": att[k + "edge_index"],
-                     "edge_attr": att[k + "edge_attr"]}
+            for aseed in (11, 12, 13):
+                k = f"{name}__{aseed}__"
+                h = vs.jitter({"num_nodes": int(att[k + "num_nodes"]), "edge_index": att[k + "edge_index"],
+                               "edge_attr": att[k + "edge_attr"], "amt_mu": g0["amt_mu"],
+                               "amt_sd": g0["amt_sd"], "t_step": g0["t_step"]}, salt_eval)
                 p = one_shot(src, model_arr, h, rng)
                 score = 0.5 * (p[att[k + "idx_a"]] + p[att[k + "idx_b"]])
                 vals.append(pr_auc(yt, score[mt]))
@@ -222,33 +296,44 @@ def evaluate_source(src: str, locked_dir: str, data: str = "syn_dev") -> dict:
         robust["rewire_adaptive"] = _adaptive_rewire(src, model_arr, g, p_clean, rng)
         for name, v in robust.items():
             res[f"attack_{name}"] = v
+        clean = max(res["clean_pr_auc"], 1e-6)
         res["robust_pr_auc"] = float(np.mean(list(robust.values())))
         res["worst_attack_pr_auc"] = float(min(robust.values()))
-        res["paper1_robust_pr_auc"] = float(np.mean([robust[a] for a in atk.PAPER1]))
-        res["robust_rel_drop"] = float(1 - res["robust_pr_auc"] / max(res["clean_pr_auc"], 1e-6))
-        res["robust_score"] = 0.5 * res["robust_pr_auc"] + 0.5 * res["worst_attack_pr_auc"]
+        # transfer/black-box attacks under Paper 1's threat model; NOT Paper 1's
+        # white-box PR-BCD (round 2, C-H5): an upper bound on robustness
+        res["transfer_rewire_pr_auc"] = float(np.mean([robust[a] for a in atk.PAPER1]))
+        res["robust_rel_drop"] = float(1 - res["robust_pr_auc"] / clean)
+        res["worst_rel_drop"] = float(1 - res["worst_attack_pr_auc"] / clean)
+        # scored on RELATIVE retention, so it does not just track clean accuracy;
+        # only a detector well above chance can earn it
+        retention = (0.5 * np.clip(res["robust_pr_auc"] / clean, 0, 1)
+                     + 0.5 * np.clip(res["worst_attack_pr_auc"] / clean, 0, 1))
+        res["robust_score"] = float(retention * np.clip((res["clean_lift"] - 1) / 9, 0, 1))
 
         # 4. explanations ------------------------------------------------------------
-        res.update(_explain(src, model_arr, g, p_clean, rng))
+        res.update(_explain(src, model_arr, g, p_clean, rng, cal, n_targets))
     except SandboxError as e:
         return _fail(f"oracle: {e}", **res)
 
-    # an explanation of a useless detector is worth little
-    res["explain_score"] = float(res.get("explain_score", 0.0) * min(1.0, res["clean_pr_auc"] / 0.3))
+    # an explanation of a useless detector is worth little (lift-based, so the
+    # factor means the same on datasets with different base rates)
+    det = float(np.clip((res["clean_lift"] - 1) / 9, 0, 1))
+    res["explain_score"] = float(res.get("explain_score", 0.0) * det)
 
     # 5. scalability -----------------------------------------------------------------
-    res.update(_scalability(src, model_arr, locked_dir, ds, g, res["clean_pr_auc"], rng))
+    res.update(_scalability(src, model_arr, locked_dir, ds, split, g, res["clean_roc_auc"], rng,
+                            salt_eval))
 
     # aggregate ------------------------------------------------------------------------
     explain_cpu = res.get("explain_cpu_s_mean", EXPLAIN_TIMEOUT_S)
     res["speed_score"] = float(0.5 * np.clip(1 - res["train_cpu_s"] / (2 * TRAIN_BUDGET_S), 0, 1)
                                + 0.5 * np.clip(1 - explain_cpu / 10.0, 0, 1))
     combined = sum(w * float(res.get(k, 0.0)) for k, w in WEIGHTS.items())
-    res["test_base_rate"] = float(yt.mean())
-    if res["clean_pr_auc"] < GATE_FACTOR * res["test_base_rate"]:
-        combined *= 0.2
-        res["gate"] = f"clean PR-AUC below {GATE_FACTOR}x base rate"
-    res["combined_score"] = float(combined)
+    # smooth detection factor instead of a cliff (round 2, C-H1): 0.2 at lift 1
+    # (chance), 1.0 from lift GATE_LIFT up, linear in between
+    gate = float(0.2 + 0.8 * np.clip((res["clean_lift"] - 1) / (GATE_LIFT - 1), 0, 1))
+    res["detection_factor"] = gate
+    res["combined_score"] = float(combined * gate)
     res["eval_s"] = time.time() - t_start
     return res
 
@@ -282,7 +367,7 @@ def _adaptive_rewire(src, model_arr, g, p_clean, rng):
     return pr_auc(g["y"][g["mask_test"]], p[g["mask_test"]])
 
 
-def _pick_targets(g, p_clean, rng):
+def _pick_targets(g, p_clean, rng, n_targets=N_TARGETS):
     """Harness-chosen targets: true illicit test edges the model flags,
     round-robin over laundering patterns (stratified), fixed seed."""
     tp = np.flatnonzero(g["mask_test"] & (g["y"] == 1) & (p_clean >= THRESH))
@@ -290,25 +375,27 @@ def _pick_targets(g, p_clean, rng):
     for e in rng.permutation(tp):
         by_pat.setdefault(int(g["pattern_id"][e]), []).append(int(e))
     order, pats = [], list(by_pat.values())
-    while pats and len(order) < N_TARGETS:
+    while pats and len(order) < n_targets:
         for lst in list(pats):
             order.append(lst.pop())
             if not lst:
                 pats.remove(lst)
-            if len(order) >= N_TARGETS:
+            if len(order) >= n_targets:
                 break
     return order
 
 
-def _explain(src, model_arr, g, p_clean, rng):
+def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGETS):
     gq = unlabelled(g)
-    targets = _pick_targets(g, p_clean, rng)
+    targets = _pick_targets(g, p_clean, rng, n_targets)
     res = {"explain_targets": len(targets)}
     if not targets:
         return {**res, "explain_score": 0.0, "explain_error": "model flags no true positives"}
     mt = g["mask_test"]
     flips, fids, size_s, pl_s, sizes_ok, pl_ok = [], [], [], [], [], []
     atex_flip, atex_fid, atex_size, atex_pl = [], [], [], []   # paper-exact (Appendix A.5)
+    atex_fid_cal, bal, recipe = [], [], []
+    crim = set(atk.criminal_accounts(g).tolist())
     walls, cpus, errors, collateral_fail = [], [], [], 0
     proposals = {}
     ex = Sandbox(src, "explain")
@@ -322,7 +409,7 @@ def _explain(src, model_arr, g, p_clean, rng):
         return {**res, "explain_score": 0.0, "explain_error": f"explainer load: {str(r.get('error'))[:200]}"}
     try:
         for t in targets:
-            gp, eperm, nperm = relabel(gq, rng)
+            gp, eperm, nperm = relabel(gq, _QRNG[0])
             inv_node = np.empty_like(nperm); inv_node[nperm] = np.arange(len(nperm))
             t_new = int(np.flatnonzero(eperm == t)[0])
             msg, arrs = graph_arrays(gp)
@@ -350,66 +437,101 @@ def _explain(src, model_arr, g, p_clean, rng):
     finally:
         ex.close()
 
-    # verification: one fresh oracle per target
+    # verification: one fresh oracle per target. A counterfactual is VALID only
+    # if the decision flips AND far-away predictions are left alone (round 2,
+    # V-3/V-4: every reported and scored metric uses valid CFs only; the raw
+    # paper-style numbers are kept as *_unfiltered for transparency)
     edit_rng = np.random.default_rng(SEED + 1)
+    raw_flip, raw_fid = [], []
     for t in targets:
         p0 = p_clean[t]
+        c0 = float(cal(np.array([p0]))[0])
         try:
             h, touched, new_id = apply_edits(gq, t, proposals.get(t), edit_rng)
         except EditError as e:
             if t in proposals:
                 errors.append(str(e)[:100])
             flips.append(0.0); fids.append(0.0); size_s.append(0.0); pl_s.append(0.0)
-            atex_flip.append(0.0); atex_fid.append(0.0)        # no valid edit: no change
+            atex_flip.append(0.0); atex_fid.append(0.0); atex_fid_cal.append(0.0)
+            raw_flip.append(0.0); raw_fid.append(0.0)
             continue
         p = one_shot(src, model_arr, h, rng)
         p1 = p[new_id[t]]
-        far = mt & ~edges_touching(gq, node_hops(gq, touched, 2))
-        keep_far = far & (new_id >= 0)
-        coll = float(np.mean(np.abs(p[new_id[keep_far]] - p_clean[keep_far]))) if keep_far.any() else 0.0
-        ok = (p1 < THRESH) and coll <= COLLATERAL_MAX
-        if coll > COLLATERAL_MAX:
+        c1 = float(cal(np.array([p1]))[0])
+        if not _collateral_ok(p, p_clean, new_id, mt & ~edges_touching(gq, node_hops(gq, touched, 2))):
             collateral_fail += 1
+            ok = False
+        else:
+            ok = bool(p1 < THRESH)
+        raw_flip.append(float(p1 < THRESH)); raw_fid.append(float(p0 - p1))
         flips.append(float(ok))
-        fids.append(float(np.clip((p0 - p1) / p0, 0, 1)))
-        atex_flip.append(float(p1 < THRESH))
-        atex_fid.append(float(p0 - p1))
-        if p1 < THRESH:
-            atex_size.append(len(proposals[t]))
-            atex_pl.append(atex_plausibility(gq, h, touched))
+        atex_flip.append(float(ok))
+        atex_fid.append(float(p0 - p1) if ok else 0.0)
+        atex_fid_cal.append(c0 - c1 if ok else 0.0)
+        fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) if ok else 0.0)
         if ok:
-            n_ed = len(proposals[t])
+            recipe.append(_recipe_flip(src, model_arr, gq, t, proposals[t], crim, edit_rng, rng))
+            n_ed = edit_cost(proposals[t])
+            atex_size.append(n_ed)
+            atex_pl.append(atex_plausibility(gq, h, touched))
+            bal.append(balance_violation(gq, h, touched))
             pl = plausibility(gq, h, touched)
             sizes_ok.append(n_ed); pl_ok.append(pl)
             size_s.append(1 - (n_ed - 1) / KAPPA); pl_s.append(pl)
         else:
             size_s.append(0.0); pl_s.append(0.0)
 
-    # null model: random local edits of the same size
-    null_flips = []
-    for t in targets[:N_NULL]:
-        size = len(proposals[t]) if t in proposals else 2
+    # null model: random local edits of the same cost, every edit form; its
+    # flip rate AND its calibrated fidelity are subtracted (round 2, V-6)
+    null_flips, null_fids = [], []
+    for t in targets[:max(N_NULL, len(targets) // 2)]:
+        size = edit_cost(proposals[t]) if t in proposals else 2
         edits = random_local_edits(gq, t, max(1, size), edit_rng)
         try:
-            h, _, new_id = apply_edits(gq, t, edits, edit_rng)
+            h, touched, new_id = apply_edits(gq, t, edits, edit_rng)
         except EditError:
             continue
-        null_flips.append(float(one_shot(src, model_arr, h, rng)[new_id[t]] < THRESH))
+        p = one_shot(src, model_arr, h, rng)
+        p1 = p[new_id[t]]
+        ok = bool(p1 < THRESH) and _collateral_ok(
+            p, p_clean, new_id, mt & ~edges_touching(gq, node_hops(gq, touched, 2)))
+        c0, c1 = float(cal(np.array([p_clean[t]]))[0]), float(cal(np.array([p1]))[0])
+        null_flips.append(float(ok))
+        null_fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) if ok else 0.0)
     v = float(np.mean(flips))
     v0 = float(np.mean(null_flips)) if null_flips else 0.0
-    core = (0.35 * max(0.0, v - v0) + 0.20 * float(np.mean(fids))
+    f = float(np.mean(fids))
+    f0 = float(np.mean(null_fids)) if null_fids else 0.0
+    core = (0.35 * max(0.0, v - v0) + 0.20 * max(0.0, f - f0)
             + 0.20 * float(np.mean(size_s)) + 0.25 * float(np.mean(pl_s)))
+    # explanations that are evasion recipes (round 2, B-F1): the share of ALL
+    # targets whose decision the launderer can flip with flow-preserving
+    # edits it controls. Such "explanations" expose an evadable model and
+    # earn nothing: the optimised score is scaled by (1 - recipe rate)
+    recipe_rate = float(np.sum(recipe) / len(targets))
+    core *= (1.0 - recipe_rate)
     coverage = min(1.0, len(targets) / 8)
     return {**res,
-            # ATEX-CF metrics exactly as defined in the paper (Appendix A.5):
-            # flip of the model's own decision, absolute confidence drop over
-            # all N targets, size and Eq. 9 plausibility over successful CFs
+            # ATEX-CF metrics as defined in the paper (Appendix A.5): flip of
+            # the model's own decision, absolute confidence drop over all N
+            # targets, size (edge additions + deletions) and Eq. 9
+            # plausibility over successful CFs; a CF counts as successful only
+            # if it also passes the harness validity (collateral) check
             "atex_misclassification": float(np.mean(atex_flip)),
             "atex_fidelity": float(np.mean(atex_fid)),
+            # same on harness-calibrated probabilities (round 2, C-H3): output
+            # sharpening does not change it
+            "atex_fidelity_calibrated": float(np.mean(atex_fid_cal)),
+            # money-flow balance violation of successful CFs (owner requirement)
+            "explain_balance_violation": float(np.mean(bal)) if bal else float("nan"),
             "atex_size": float(np.mean(atex_size)) if atex_size else float("nan"),
             "atex_plausibility": float(np.mean(atex_pl)) if atex_pl else float("nan"),
             "atex_time_s": float(np.mean(walls)) if walls else EXPLAIN_TIMEOUT_S,
             "atex_n_targets": len(targets), "atex_n_success": len(atex_size),
+            # without the validity (collateral) filter, as the paper computes them
+            "atex_misclassification_unfiltered": float(np.mean(raw_flip)),
+            "atex_fidelity_unfiltered": float(np.mean(raw_fid)),
+            "explain_null_fidelity": f0,
             # harness variants (verified: collateral check; relative fidelity;
             # directed-cycle plausibility) used in the optimised score
             "explain_misclassification": v,
@@ -419,11 +541,49 @@ def _explain(src, model_arr, g, p_clean, rng):
             "explain_time_s": float(np.mean(walls)) if walls else EXPLAIN_TIMEOUT_S,
             # safeguards
             "explain_null_flip_rate": v0,
+            "explain_recipe_rate": recipe_rate,
             "explain_collateral_fail": collateral_fail,
             "explain_cpu_s_mean": float(np.mean(cpus)) if cpus else EXPLAIN_TIMEOUT_S,
             "explain_errors": "; ".join(errors[:3]),
             "explain_core": core,
             "explain_score": float(core * coverage)}
+
+
+def _collateral_ok(p, p_clean, new_id, far):
+    """Far-away transactions (beyond 2 hops of every touched account) must keep
+    their predictions: mean |dp| <= COLLATERAL_MAX, mean |dp| <= 25% of their
+    mean clean probability + 0.001 (relative: low-prevalence data, round 2
+    V-4), and at most 2% of far transactions flagged before or after may
+    change decision."""
+    keep = far & (new_id >= 0)
+    if not keep.any():
+        return True
+    a, b = p_clean[keep], p[new_id[keep]]
+    d = float(np.abs(b - a).mean())
+    flagged = (a >= THRESH) | (b >= THRESH)
+    dec_rate = float(np.mean((a >= THRESH)[flagged] != (b >= THRESH)[flagged])) if flagged.any() else 0.0
+    return d <= COLLATERAL_MAX and d <= 0.25 * float(a.mean()) + 1e-3 and dec_rate <= 0.02
+
+
+def _recipe_flip(src, model_arr, gq, t, edits, crim, edit_rng, rng):
+    """1.0 if the part of a successful counterfactual that a launderer could
+    carry out WITHOUT giving up its money flow still flips the target:
+    payments it sends (add with a criminal sender) and redirections of its own
+    payments (rewire of an edge sent by a criminal account). Deletions are
+    excluded: not making the laundering payment is not an evasion."""
+    ei = gq["edge_index"]
+    sub = [e for e in edits
+           if (e["op"] == "add" and int(e["u"]) in crim)
+           or (e["op"] == "rewire" and int(ei[0, e["e"]]) in crim)]
+    if not sub:
+        return 0.0
+    if len(sub) == len(edits):
+        return 1.0                                  # the verified CF itself is a recipe
+    try:
+        h, _, new_id = apply_edits(gq, t, sub, edit_rng)
+    except EditError:
+        return 0.0
+    return float(one_shot(src, model_arr, h, rng)[new_id[t]] < THRESH)
 
 
 def _map_edits(edits, eperm, inv_node):
@@ -454,9 +614,11 @@ def _map_edits(edits, eperm, inv_node):
 
 def _warm_graph(g):
     """Unrelated synthetic warm-up graph with g's feature width: amount and time
-    from the generator, categorical columns resampled from g's rows."""
+    from the generator, categorical columns resampled from g's rows. Its size
+    and seed are secret and random per call, so a candidate cannot recognise
+    the warm-up and know that the next call is timed (round 2, V-2)."""
     from data_gen import generate
-    w = generate(3000, 777)
+    w = generate(int(_QRNG[0].integers(1500, 6000)), int(_QRNG[0].integers(1, 2**31)))
     ea = w["edge_attr"]
     D = g["edge_attr"].shape[1]
     if D != ea.shape[1]:
@@ -466,46 +628,82 @@ def _warm_graph(g):
     return {"num_nodes": int(w["num_nodes"]), "edge_index": w["edge_index"], "edge_attr": ea}
 
 
-def _scalability(src, model_arr, locked_dir, ds, g, clean_auc, rng):
+def _solve_exponent(E, t):
+    """k with t_i = a + b E_i^k through three points (true edge counts, so
+    graphs need not be exactly 1:2:4; constant overhead a cancels). Falls
+    back to the log-log slope of t against E when no k in [0.1, 4] fits."""
+    E = np.asarray(E, float); t = np.asarray(t, float)
+    r = (t[2] - t[1]) / (t[1] - t[0]) if t[1] > t[0] and t[2] > t[1] else None
+
+    def f(k):
+        return (E[2] ** k - E[1] ** k) / (E[1] ** k - E[0] ** k)
+    if r is not None and f(0.1) <= r <= f(4.0):
+        lo, hi = 0.1, 4.0                     # f is increasing in k
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            lo, hi = (mid, hi) if f(mid) < r else (lo, mid)
+        return 0.5 * (lo + hi)
+    return float(np.polyfit(np.log(E), np.log(np.maximum(t, 1e-6)), 1)[0])
+
+
+SCAL_REPS = 3
+BASE_MB = 120.0          # measured: trivial oracle importing torch+numpy peaks at 123 MB (cgroup)
+
+
+def _scalability(src, model_arr, locked_dir, ds, split, g, clean_roc, rng, salt=0):
+    """Marginal runtime and memory growth over 1x/2x/4x graphs of the SAME
+    split (dev or holdout). Memory is the sandbox cgroup's TOTAL peak over the
+    whole process life (load, warm-up, query): nothing is subtracted, so
+    allocating early cannot hide memory (round 2, A3). Time is the CPU time
+    of the query (cgroup, all threads), not wall clock, on dedicated cores,
+    median of SCAL_REPS fresh processes (round 2, C1)."""
     sizes = {"1x": unlabelled(g),
-             "2x": load_graph(os.path.join(locked_dir, f"{ds}_scale2x.npz")),
-             "4x": load_graph(os.path.join(locked_dir, f"{ds}_scale4x.npz"))}
+             "2x": vs.jitter(load_graph(os.path.join(locked_dir, f"{ds}_{split}_scale2x.npz")), salt),
+             "4x": vs.jitter(load_graph(os.path.join(locked_dir, f"{ds}_{split}_scale4x.npz")), salt)}
+    E = [sizes[k]["edge_index"].shape[1] for k in ("1x", "2x", "4x")]
     warm = _warm_graph(g)
     times = {k: [] for k in sizes}
     mem = {k: [] for k in sizes}
     p4 = None
     try:
-        for rep in range(2):
+        for rep in range(SCAL_REPS):
             for k, gg in sizes.items():
                 with Fresh(src, model_arr, rng) as f:
                     f.predict(warm)                           # warm-up on an unrelated graph
-                    base = f.sb.peak_rss_mb()
-                    f.sb.reset_peak()
+                    c0 = f.sb.cpu_seconds()
                     p = f.predict(unlabelled(gg))
-                    times[k].append(f.last_wall)
-                    mem[k].append(max(f.sb.peak_rss_mb() - base, 0.0))
+                    times[k].append(f.sb.cpu_seconds() - c0)
+                    mem[k].append(f.sb.peak_rss_mb())          # total peak, never reset
                     if k == "4x" and rep == 0:
                         p4 = p
     except SandboxError as e:
         return {"scal_score": 0.0, "scal_error": str(e)[:200]}
-    t = {k: float(np.median(v)) for k, v in times.items()}
-    m = {k: float(np.median(v)) for k, v in mem.items()}
-    num, den = t["4x"] - t["2x"], t["2x"] - t["1x"]
-    k_time = float(np.log2(num / den)) if num > 0 and den > 0 else float(np.log(t["4x"] / t["1x"]) / np.log(4))
-    k_mem = float(np.log((m["4x"] + 8) / (m["1x"] + 8)) / np.log(4))
+    t = [float(np.median(times[k])) for k in ("1x", "2x", "4x")]
+    m = [float(np.median(mem[k])) for k in ("1x", "2x", "4x")]
+    if not all(np.isfinite(t + m)):
+        return {"scal_score": 0.0, "scal_error": "non-finite timing or memory reading"}
+    # a time that does not grow with the graph is not credible (round 2,
+    # V-2: padding small graphs made the exponent <= 0): score its part 0
+    monotone = t[0] < t[1] < t[2]
+    k_time = _solve_exponent(E, t) if monotone else float("nan")
+    extra = [max(x - BASE_MB, 0.0) + 8.0 for x in m]
+    k_mem = float(np.log(extra[2] / extra[0]) / np.log(E[2] / E[0]))
+    bpe = max(m[2] - BASE_MB, 0.0) * 2**20 / E[2]               # bytes per edge at 4x
     g4 = sizes["4x"]
     auc4 = pr_auc(g4["y"][g4["mask_test"]], p4[g4["mask_test"]])
-    eps = g4["edge_index"].shape[1] / max(t["4x"], 1e-3)
-    score = (0.45 * np.clip((1.5 - k_time) / 0.5, 0, 1) + 0.25 * np.clip((1.5 - k_mem) / 0.5, 0, 1)
+    eps = E[2] / max(t[2], 1e-3)                            # edges per CPU second
+    score = (0.45 * (np.clip((1.5 - k_time) / 0.5, 0, 1) if monotone else 0.0)
+             + 0.125 * np.clip((1.5 - k_mem) / 0.5, 0, 1)
+             + 0.125 * np.clip((5.0 - np.log10(max(bpe, 1.0))) / 2.0, 0, 1)
              + 0.30 * np.clip((np.log10(eps) - 4) / 3, 0, 1))
-    # must stay accurate at scale; compared as lift over the base rate because
-    # the larger graphs have a lower illicit rate than the 1x graph
-    base1 = float(g["y"][g["mask_test"]].mean())
-    base4 = float(g4["y"][g4["mask_test"]].mean())
-    lift1, lift4 = clean_auc / base1, auc4 / base4
-    if lift4 < 0.6 * lift1:
+    # must stay accurate at scale; compared by ROC-AUC, which does not depend
+    # on prevalence (the 4x graphs have a lower illicit rate; round 2, C-L1)
+    roc4 = roc_auc(g4["y"][g4["mask_test"]], p4[g4["mask_test"]])
+    if roc4 < clean_roc - 0.10:
         score = 0.0
-    return {"scal_time_exponent": k_time, "scal_mem_exponent": k_mem,
-            "scal_edges_per_s": float(eps), "scal_mem_mb_4x": m["4x"],
-            "scal_pr_auc_4x": auc4, "scal_lift_1x": lift1, "scal_lift_4x": lift4,
+    return {"scal_time_exponent": k_time, "scal_time_monotone": int(monotone), "scal_mem_exponent": k_mem,
+            "scal_bytes_per_edge_4x": float(bpe), "scal_edges": E,
+            "scal_edges_per_s": float(eps), "scal_mem_mb_4x": m[2],
+            "scal_pr_auc_4x": auc4, "scal_roc_auc_1x": clean_roc, "scal_roc_auc_4x": roc4,
+            "scal_cpu_s": t,
             "scal_score": float(score)}

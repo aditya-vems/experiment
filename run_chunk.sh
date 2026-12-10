@@ -1,23 +1,42 @@
 #!/bin/bash
 # Run one resumable chunk of evolution (fits inside the 2-hour job limit).
 #   ./run_chunk.sh <iterations>
-# Resumes from the newest checkpoint if one exists. Refuses to start if the
-# harness fails its integrity check. The API key is read from a root-only
-# file and only exported into this process's environment.
+# Resumes from the newest checkpoint. Refuses to start if the run was halted
+# (locked/HALT) or the full audit (ledger chain, manifest, runtime content,
+# sandbox image) fails. The API key is read from a root-only file and only
+# exported into this process's environment. Exit codes: 0 ok, 3 refused,
+# otherwise openevolve-run's (70 = evaluator halted on an integrity failure).
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")"
 ITER=${1:-20}
+unset AML_SECRETS_DIR AML_REVIEW_COPY PYTHONPATH PYTHONHOME PYTHONSTARTUP
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPYCACHEPREFIX=/var/lib/evo_pycache
+rm -rf "$PYTHONPYCACHEPREFIX"; mkdir -m 700 "$PYTHONPYCACHEPREFIX"
 source /home/claude/venv/bin/activate
-python -c "import evaluator; evaluator.verify_manifest(); print('integrity OK')"
+if [ -e locked/HALT ]; then echo "run halted: $(cat locked/HALT)" | tee -a run_log.txt; exit 3; fi
+# the sandbox image lives in tmpfs and is lost on a container restart:
+# rebuild it; build_runtime.py refuses unless it reproduces the sealed digest
+if ! mountpoint -q /var/lib/evo_runtime; then
+  echo "runtime image missing (container restart?): rebuilding $(date -Is)" >> run_log.txt
+  python build_runtime.py >> run_log.txt 2>&1 || { echo "runtime rebuild FAILED" >> run_log.txt; exit 3; }
+fi
+python -c "import sys; sys.path.insert(0,'harness'); import sandbox; sandbox.sweep_stale()"
+python audit.py > audit_last.txt 2>&1 || { echo "audit FAILED $(date -Is)" >> run_log.txt; cat audit_last.txt >> run_log.txt; exit 3; }
 export ANTHROPIC_API_KEY="$(cat /root/.secrets/anthropic_key)"
 export ENABLE_ARTIFACTS=true
 OUT=openevolve_output
-LAST=$(ls -d $OUT/checkpoints/checkpoint_* 2>/dev/null | sort -t_ -k2 -n | tail -1 || true)
+mkdir -p "$OUT"; chmod 700 "$OUT"
+LAST=$(ls -d "$OUT"/checkpoints/checkpoint_* 2>/dev/null | awk -F_ '{print $NF" "$0}' | sort -n | tail -1 | cut -d' ' -f2- || true)
 ARGS=(initial_program.py evaluator.py --config config.yaml --output "$OUT" --iterations "$ITER")
 if [ -n "$LAST" ]; then
   echo "resuming from $LAST"
   ARGS+=(--checkpoint "$LAST")
 fi
-echo "chunk start $(date -Is) iterations=$ITER" >> run_log.txt
-timeout 6900 openevolve-run "${ARGS[@]}" >> run_log.txt 2>&1 || echo "chunk exit $? $(date -Is)" >> run_log.txt
-echo "chunk end $(date -Is)" >> run_log.txt
+echo "chunk start $(date -Is) iterations=$ITER resume=${LAST:-none}" >> run_log.txt
+RC=0
+timeout 6900 openevolve-run "${ARGS[@]}" >> run_log.txt 2>&1 || RC=$?
+python -c "import sys; sys.path.insert(0,'harness'); import sandbox; sandbox.sweep_stale()" || true
+echo "chunk end $(date -Is) exit=$RC" >> run_log.txt
+exit $RC

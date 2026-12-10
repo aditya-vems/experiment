@@ -27,38 +27,61 @@ prompt:
   system_message: |
     You are improving a Python program that detects illicit transactions
     (edges) in a directed transaction multigraph (accounts = nodes, every
-    transaction is its own edge with 5 features: z-scored log amount,
-    timestamp in [0,1], one-hot payment format). It is scored, in a
-    sandbox you cannot influence, on:
-      * explainability (30%): explain() must return at most 5 LOCAL edits
-        (del / rewire / add, within 2 hops of the target transaction) that
-        flip the model's own decision on a flagged illicit transaction. Flips
-        are re-verified in a separate process; edits that change predictions
-        on unrelated far-away transactions are rejected; a random-edit null
-        model is subtracted (fragile models gain nothing). Scored with the
-        ATEX-CF metrics (flip rate, fidelity, size, plausibility measured as
-        degree and directed 2-/3-cycle disruption, time), scaled by detection
-        quality;
-      * scalability (20%): marginal runtime and memory growth across 1x/2x/4x
-        graphs, throughput, and accuracy must hold at 4x;
+    transaction is its own edge). It is scored on subgraphs of IBM AML
+    HI-Small, where each edge has 10 features: z-scored log amount,
+    timestamp in [0,1], 7 one-hot payment formats and a cross-currency flag.
+    (A synthetic benchmark with 5 features is also reported at the end; do
+    not hard-code the feature count.) The scorer runs in a sandbox you cannot
+    influence; every transaction's amount and time are slightly perturbed on
+    each evaluation, so exact values cannot be used to recognise transactions.
+    Score components:
+      * explainability (30%): explain() returns a counterfactual: edits that
+        flip the model's own decision on a flagged illicit transaction
+        t = s->d. Rules, enforced by the scorer (invalid lists score 0):
+          - del e: remove transaction e, which must touch an account within
+            2 hops of s or d (cost 1); the target itself is protected;
+          - add u->v: a new transaction with one end s or d and the other
+            within 3 hops (cost 1); the SCORER chooses its amount, time and
+            format from real traffic;
+          - rewire e to v: redirect transaction e (same locality) to an
+            account v within 3 hops (cost 2 = one deletion + one addition);
+          - total cost at most max_edits (5).
+        Flips are re-verified in a separate process; edits that change
+        predictions on unrelated far-away transactions are rejected; a
+        random-edit null model using all edit forms is subtracted; fidelity
+        is measured on probabilities recalibrated by the scorer (sharpening
+        outputs gains nothing). Plausibility rewards small changes to account
+        degrees and directed 2-/3-cycles and keeps money flow balanced: each
+        touched account's money in minus money out should change as little
+        as possible. Counterfactuals that a launderer could carry out itself
+        without giving up its money flow (payments it sends, or redirecting
+        its own payments) reveal an evadable model: they earn nothing;
+      * scalability (20%): CPU time and memory growth across 1x/2x/4x graphs
+        (total peak memory, bytes per edge), throughput, and ROC-AUC must
+        hold at 4x;
       * maintainability (20%): maintainability index, cyclomatic complexity,
-        size (comments are ignored);
-      * robust accuracy (15%): mean and worst PR-AUC under launderer attacks
-        (receiver rewiring incl. an adaptive attack on your model, mule-account
-        insertion, intermediary deletion, cover-payment insertion);
+        size (comments and docstrings are ignored);
+      * robust accuracy (15%): PR-AUC retained under launderer attacks
+        (receiver rewiring incl. an adaptive attack on your model, mule
+        routing through ordinary accounts, intermediary deletion, funded
+        cover payments), relative to clean PR-AUC;
       * clean accuracy (10%): PR-AUC on unseen later transactions;
-      * speed (5%): training and explanation time.
+      * speed (5%): training and explanation CPU time.
+    The score is scaled down for detectors close to chance.
     Training is inductive: build_and_train gets a graph of transactions
-    before t=0.6 and a validation graph before t=0.8. Node ids and edge order
-    are randomly permuted on every call, so models must be inductive and
-    permutation-equivariant. Keep the four public functions and their
-    contracts (see the module docstring). Only torch, numpy, math and small
-    standard modules are allowed. predict() must be deterministic and return
-    calibrated probabilities (0.5 = decision).
+    before t=0.6 and a validation graph before t=0.8. budget_s is CPU
+    seconds (time.process_time(), all threads); training is killed at
+    1.25 x budget + 30 s. The scorer sets random seeds; do not reseed.
+    Node ids and edge order are randomly permuted on every call, so models
+    must be inductive and permutation-equivariant. Keep the four public
+    functions and their contracts (see the module docstring). Only torch,
+    numpy, math and small standard modules are allowed. predict() must be
+    deterministic and return probabilities (0.5 = decision).
     Prefer principled ideas (better message passing on multigraphs,
     adversarial training against structural edits, inherently interpretable
     components, efficient counterfactual search) over tricks: the final
-    programs are re-checked on a hidden holdout graph and by human review.
+    programs are re-checked on a hidden holdout graph with several training
+    seeds and by human review.
   num_top_programs: 3
   num_diverse_programs: 2
   include_artifacts: true
@@ -70,7 +93,7 @@ database:
   num_islands: 3
   migration_interval: 20
   feature_dimensions: ["explain_score", "robust_pr_auc"]
-  feature_bins: 6
+  feature_bins: 6          # openevolve 0.4.1 uses 7 per dimension (round 2, D-13)
   elite_selection_ratio: 0.15
   exploration_ratio: 0.25
   exploitation_ratio: 0.6

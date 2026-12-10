@@ -1,58 +1,105 @@
-"""Final check on the hidden holdout graph (never used during evolution).
+"""Final check on the hidden holdout graphs (never used during evolution).
 
-For the top-k programs in the ledger: re-evaluate on the holdout graph and
-re-run the dev evaluation, so both overfitting to the dev evaluation (dev vs
-holdout gap) and evaluation noise (dev vs dev re-run) are visible.
+Selects the top-k programs from ledger evaluations made with the CURRENT
+sealed manifest (round 2, D-10), plus the unevolved baseline, and evaluates
+each on dev and holdout, on both benchmarks, over several harness-chosen
+training seeds (round 2, C-H2: training-seed noise dominates single runs).
+Reports mean and SD over seeds, and the paired difference to the baseline
+on the same seeds with a 95% t-interval. No improvement is claimed unless
+that interval excludes 0.
 
-    python final_check.py [k]
+    python final_check.py [k] [--seeds 101,102,103,104,105] [--targets 128]
 """
 
+import argparse
+import hashlib
 import json
+import math
 import os
 import sys
+
+import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 from evaluator import HARNESS, LEDGER, LOCKED, append_ledger, verify_manifest  # noqa: E402
 
 PER_DS = ["combined_score", "clean_pr_auc", "clean_pr_auc_ci_lo", "clean_pr_auc_ci_hi",
-          "test_base_rate", "robust_pr_auc", "worst_attack_pr_auc", "paper1_robust_pr_auc",
-          "explain_score", "atex_misclassification", "atex_fidelity", "atex_size",
-          "atex_plausibility", "atex_time_s", "explain_misclassification",
-          "explain_null_flip_rate", "scal_score", "maint_score"]
-KEYS = ["combined_score"] + [f"{d}/{k}" for d in ("syn", "ibm") for k in PER_DS]
+          "clean_roc_auc", "test_base_rate", "robust_pr_auc", "worst_attack_pr_auc",
+          "transfer_rewire_pr_auc", "robust_rel_drop", "explain_score",
+          "atex_misclassification", "atex_fidelity", "atex_fidelity_calibrated", "atex_size",
+          "atex_plausibility", "atex_time_s", "atex_n_success", "explain_recipe_rate",
+          "explain_null_flip_rate", "explain_balance_violation", "scal_score",
+          "scal_time_exponent", "scal_mem_exponent", "maint_score", "ece"]
+T975 = {2: 12.71, 3: 4.30, 4: 3.18, 5: 2.78, 6: 2.57, 7: 2.45, 8: 2.36, 9: 2.31, 10: 2.26}
 
 
-def main(k: int):
-    verify_manifest()
+def ci(diffs):
+    d = np.asarray([x for x in diffs if x is not None and math.isfinite(x)], float)
+    if len(d) < 2:
+        return float("nan"), float("nan"), float("nan")
+    m, se = float(d.mean()), float(d.std(ddof=1) / math.sqrt(len(d)))
+    t = T975.get(len(d), 2.0)
+    return m, m - t * se, m + t * se
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("k", nargs="?", type=int, default=3)
+    ap.add_argument("--seeds", default="101,102,103,104,105")
+    ap.add_argument("--targets", type=int, default=128)
+    ap.add_argument("--splits", default="dev,holdout")
+    args = ap.parse_args()
+    seeds = [int(s) for s in args.seeds.split(",")]
+    man = verify_manifest()
     sys.path.insert(0, HARNESS)
-    from evaluate_core import evaluate_all
+    from evaluate_core import DATASETS, evaluate_all
     best = {}
     with open(LEDGER) as f:
         for line in f:
             e = json.loads(line)
             m = e.get("metrics")
-            if m and "error" not in m:
-                sha = e["program_sha256"]
-                if sha not in best or m["combined_score"] > best[sha][0]["combined_score"]:
-                    best[sha] = (m, e["source"])
-    top = sorted(best.items(), key=lambda kv: -kv[1][0]["combined_score"])[:k]
-    for sha, (dev, src) in top:
-        out = {}
-        for name, data in (("holdout", "holdout"), ("dev_rerun", "dev")):
-            try:
-                out[name] = evaluate_all(src, LOCKED, data)
-            except Exception as ex:
-                out[name] = {"error": f"{type(ex).__name__}: {ex}"}
-        append_ledger({"event": "final_check", "program_sha256": sha,
-                       "metrics_dev": dev, **{f"metrics_{n}": m for n, m in out.items()}})
-        print(f"\nprogram {sha[:12]}")
-        print(f"  {'metric':26s} {'dev':>8s} {'dev rerun':>10s} {'holdout':>8s}")
-        for key in KEYS:
-            vals = [dev.get(key), out["dev_rerun"].get(key), out["holdout"].get(key)]
-            print(f"  {key:26s} " + " ".join(f"{v:>9.4f}" if isinstance(v, (int, float)) else f"{'n/a':>9s}"
-                                            for v in vals))
+            if not m or "error" in m or e.get("manifest_sha256") != man or "source" not in e:
+                continue
+            sha = e["program_sha256"]
+            if sha not in best or m["combined_score"] > best[sha][0]["combined_score"]:
+                best[sha] = (m, e["source"])
+    top = sorted(best.items(), key=lambda kv: -kv[1][0]["combined_score"])[:args.k]
+    base_src = open(os.path.join(ROOT, "initial_program.py")).read()
+    base_sha = hashlib.sha256(base_src.encode()).hexdigest()
+    progs = [(base_sha, base_src, "baseline")] + [(s, v[1], "evolved") for s, v in top if s != base_sha]
+    results = {}
+    for sha, src, kind in progs:
+        for split in args.splits.split(","):
+            for seed in seeds:
+                r = evaluate_all(src, LOCKED, split, datasets=DATASETS, seed=seed, n_targets=args.targets)
+                results[(sha, split, seed)] = r
+                append_ledger({"event": "final_check", "program_sha256": sha, "kind": kind,
+                               "split": split, "seed": seed, "manifest_sha256": man, "metrics": r})
+                print(f"{kind} {sha[:10]} {split} seed {seed}: combined {r.get('combined_score')}",
+                      flush=True)
+    for sha, src, kind in progs:
+        print(f"\n=== {kind} {sha[:12]}  (mean +- SD over seeds {seeds}; paired diff vs baseline, 95% CI)")
+        for split in args.splits.split(","):
+            print(f"  -- {split}")
+            for ds in DATASETS:
+                for key in PER_DS:
+                    k = f"{ds}/{key}"
+                    v = [results[(sha, split, s)].get(k) for s in seeds]
+                    v = [x for x in v if isinstance(x, (int, float)) and math.isfinite(x)]
+                    if not v:
+                        continue
+                    line = f"  {k:36s} {np.mean(v):9.4f} +- {np.std(v, ddof=1) if len(v) > 1 else 0:7.4f}"
+                    if kind != "baseline":
+                        diffs = []
+                        for s in seeds:
+                            a, b = results[(sha, split, s)].get(k), results[(base_sha, split, s)].get(k)
+                            ok = all(isinstance(x, (int, float)) and math.isfinite(x) for x in (a, b))
+                            diffs.append(a - b if ok else None)
+                        m, lo, hi = ci(diffs)
+                        line += f"   diff {m:+.4f} [{lo:+.4f}, {hi:+.4f}]"
+                    print(line)
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 3)
+    main()

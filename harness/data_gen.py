@@ -137,8 +137,9 @@ def generate(num_nodes: int, seed: int, licit_per_node: float = 7.0,
     src, dst = arr[:, 0].astype(np.int64), arr[:, 1].astype(np.int64)
     amt, ts, fmt = arr[:, 2], arr[:, 3].astype(np.float32), arr[:, 4].astype(np.int64)
     la = np.log1p(amt)
+    amt_mu, amt_sd = float(la.mean()), float(la.std() + 1e-8)
     edge_attr = np.zeros((len(arr), 5), dtype=np.float32)
-    edge_attr[:, 0] = (la - la.mean()) / (la.std() + 1e-8)
+    edge_attr[:, 0] = (la - amt_mu) / amt_sd
     edge_attr[:, 1] = ts
     edge_attr[np.arange(len(arr)), 2 + fmt] = 1.0
     return {
@@ -148,6 +149,8 @@ def generate(num_nodes: int, seed: int, licit_per_node: float = 7.0,
         "y": arr[:, 5].astype(np.int64),
         "pattern_id": arr[:, 6].astype(np.int64),
         "mules": np.sort(mules).astype(np.int64),
+        # value space for harness-inserted transactions (harness/valuespace.py)
+        "amt_mu": np.float64(amt_mu), "amt_sd": np.float64(amt_sd), "t_step": np.float64(0.0),
     }
 
 
@@ -183,6 +186,26 @@ def leak_report(g: dict) -> dict:
         sim += np.array([c[k] for k in zip(ei[side].tolist(), key_t.tolist(),
                                             key_a.tolist(), fmt.tolist())], dtype=float)
     rules["similar_incident_group"] = sim
+    # round 2 (C-H4): incident edges within +-0.03 in time at both endpoints,
+    # over endpoint degree. Finds the synthetic generator's burst artefact;
+    # REPORTED only (see prepare.py REPORTED_ONLY_RULES, docs)
+    t = ea[:, 1].astype(np.float64)
+    inc_key = np.sort(np.concatenate([ei[0], ei[1]]).astype(np.float64) * 4.0 + np.concatenate([t, t]))
+    burst = np.zeros(len(y))
+    for side in (0, 1):
+        q = ei[side].astype(np.float64) * 4.0 + t
+        burst += (np.searchsorted(inc_key, q + 0.03, side="right")
+                  - np.searchsorted(inc_key, q - 0.03, side="left"))
+    # round 2 (B-F3): share of an account's EARLIER (train+val) transactions
+    # that were illicit, max over endpoints. Uses past labels, so it is a
+    # memorisation signal, not a label-free rule; REPORTED only
+    past = ~m
+    ill = np.bincount(np.r_[ei[0, past], ei[1, past]], weights=np.r_[y[past], y[past]].astype(float),
+                      minlength=n)
+    tot = np.bincount(np.r_[ei[0, past], ei[1, past]], minlength=n)
+    frac = ill / np.maximum(tot, 1)
+    rules["account_history"] = np.maximum(frac[ei[0]], frac[ei[1]])
+    rules["temporal_burst"] = burst / (deg[ei[0]] + deg[ei[1]])
     out = {"base_rate": float(y[m].mean())}
     for k, s in rules.items():
         out[k] = max(_ap(y[m], s[m]), _ap(y[m], -s[m]))

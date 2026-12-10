@@ -9,12 +9,21 @@ from sklearn.metrics import average_precision_score
 KAPPA = 5              # max edits per explanation (ATEX-CF default budget)
 THRESH = 0.5           # decision threshold: predict() must return calibrated probabilities
 ALPHA_DEG, ALPHA_CYC = 1.5, 1.0   # ATEX-CF plausibility weights (alpha_deg, alpha_motif)
+ALPHA_BAL = 1.0                   # harness variant only: money-flow balance term
 
 
 def pr_auc(y, p):
     if y.sum() == 0 or not np.all(np.isfinite(p)):
         return 0.0
     return float(average_precision_score(y, p))
+
+
+def roc_auc(y, p):
+    """ROC-AUC: independent of prevalence (used to compare across graph sizes)."""
+    from sklearn.metrics import roc_auc_score
+    if y.sum() == 0 or y.sum() == len(y) or not np.all(np.isfinite(p)):
+        return 0.5
+    return float(roc_auc_score(y, p))
 
 
 def simple_adj(g):
@@ -47,12 +56,16 @@ def degrees(g, nodes):
 
 def plausibility(g0, g1, touched):
     """Directed-cycle VARIANT of ATEX-CF S_plau (used in the optimised score;
-    the paper-exact version is atex_plausibility below). S_plau = 2(1 - sigmoid(L)), L = a_deg*DegAnom + a_cyc*CycleViol.
+    the paper-exact version is atex_plausibility below). S_plau = 2(1 - sigmoid(L)).
 
     DegAnom   : sum over touched accounts |d' - d| / (1 + d)
     CycleViol : same normalised change of directed 2- and 3-cycle counts
                 (replaces ATEX-CF's undirected clustering coefficient, which
                 is undefined on directed multigraphs).
+    BalViol   : sum over touched accounts |change of net money flow| /
+                (1 + gross flow before) (owner requirement: edits should keep
+                each account's money in minus money out; not in ATEX-CF).
+    L = 1.5 DegAnom + 1.0 CycleViol + 1.0 BalViol.
     """
     touched = np.unique(np.asarray(touched, dtype=np.int64))
     if len(touched) == 0:
@@ -65,7 +78,9 @@ def plausibility(g0, g1, touched):
     c20, c30 = node_cycles(a0, old)
     c21, c31 = node_cycles(a1, old)
     cyc = float(np.sum(np.abs(c21 - c20) / (1 + c20) + np.abs(c31 - c30) / (1 + c30)))
-    L = ALPHA_DEG * deg_anom + ALPHA_CYC * cyc
+    from valuespace import balance_violation
+    bal = balance_violation(g0, g1, touched)
+    L = ALPHA_DEG * deg_anom + ALPHA_CYC * cyc + ALPHA_BAL * bal
     return float(2.0 * (1.0 - 1.0 / (1.0 + np.exp(-L))))
 
 
@@ -73,7 +88,16 @@ class EditError(ValueError):
     pass
 
 
-LOCAL_HOPS = 2          # ATEX-CF searches the (l+1)-hop neighbourhood of the target
+# Locality (round 2, C-M2). ATEX-CF searches the (l+1)-hop neighbourhood of
+# the target for an l-layer model. We fix l = 2 for every candidate (a model's
+# depth is not declared): deletions and rewires may touch any transaction with
+# an endpoint within DEL_HOPS = 2 hops of s or d (so the edge is within 3
+# hops); new endpoints (add, rewire target) lie within ADD_HOPS = 3 hops.
+# Deviation from ATEX-CF: additions are local here (ATEX-CF draws them from
+# GOttack, non-locally); this is stated with every reported table.
+DEL_HOPS = 2
+ADD_HOPS = 3
+LOCAL_HOPS = ADD_HOPS
 
 
 def _int(v, what):
@@ -82,32 +106,40 @@ def _int(v, what):
     return int(v)
 
 
+def edit_cost(edits):
+    """ATEX-CF counts edge additions plus deletions (Eq. 8): a rewire is one
+    deletion and one addition, so it costs 2 (round 2, C-M1)."""
+    return sum(2 if isinstance(e, dict) and e.get("op") == "rewire" else 1 for e in edits)
+
+
 def apply_edits(g, target, edits, rng, kappa=KAPPA):
     """Validate and apply a counterfactual edit list (ids in g's numbering).
 
     Allowed ops, all local to the target transaction t = (s -> d):
       {"op":"del", "e":id}             remove transaction id; it must touch an
-                                       account within 1 hop of s or d
+                                       account within 2 hops of s or d (cost 1)
       {"op":"rewire", "e":id, "v":a}   redirect transaction id (same locality)
-                                       to account a within 2 hops of s or d
+                                       to account a within 3 hops of s or d
+                                       (cost 2: one deletion + one addition)
       {"op":"add", "u":a, "v":b}       new transaction a->b; one end must be s
-                                       or d, the other within 2 hops. Its
-                                       features are chosen HERE (licit amount
-                                       and format marginals, time near t's);
-                                       the candidate cannot plant a signature.
-    The target itself may not be removed or rewired. Returns
+                                       or d, the other within 3 hops (cost 1). Its
+                                       features are chosen HERE: a real
+                                       remote transaction near t in time is
+                                       transplanted (see below); the
+                                       candidate cannot plant a signature.
+    Total cost <= kappa. The target itself may not be removed or rewired. Returns
     (new graph, touched accounts, old->new edge id map).
     """
     from graphops import node_hops
     if not isinstance(edits, list) or not edits:
         raise EditError("empty explanation")
-    if len(edits) > kappa:
-        raise EditError(f"{len(edits)} edits > budget {kappa}")
+    if edit_cost(edits) > kappa:
+        raise EditError(f"edit cost {edit_cost(edits)} > budget {kappa} (rewire counts 2)")
     n = int(g["num_nodes"]); E = g["edge_index"].shape[1]
     ei = g["edge_index"].copy(); ea = g["edge_attr"]
     s, d = int(ei[0, target]), int(ei[1, target])
-    near1 = node_hops(g, [s, d], 1)
-    near2 = node_hops(g, [s, d], LOCAL_HOPS)
+    near1 = node_hops(g, [s, d], DEL_HOPS)
+    near2 = node_hops(g, [s, d], ADD_HOPS)
     keep = np.ones(E, dtype=bool)
     add_s, add_d = [], []
     touched, seen = [s, d], set()
@@ -141,40 +173,90 @@ def apply_edits(g, target, edits, rng, kappa=KAPPA):
             touched += [u, v]
         else:
             raise EditError(f"unknown op in {ed}")
+    donors = []
+    if add_s:
+        # round 3: an added transaction is a REAL row of the same period,
+        # transplanted. New values (even with a real amount) were detectable
+        # on IBM (insertion check AUC 0.91): most IBM amounts recur in series
+        # with fixed repeat counts that a new row changes. A donor transaction
+        # far from the target (both accounts outside the 3-hop neighbourhood),
+        # with its time closest to the target's, is removed where it was and
+        # re-inserted, values bit-identical, as u -> v. No value statistic
+        # changes; the donor's two remote accounts lose one payment (harness
+        # side effect, not charged to the explanation).
+        far = ~(near2[ei[0]] | near2[ei[1]]) & keep
+        far[target] = False
+        cand = np.flatnonzero(far)
+        if len(cand) < 4 * len(add_s) + 16:
+            cand = cand[:0]                     # too few remote rows: fall back below
+    if add_s and len(cand):
+        dt = np.abs(ea[cand, 1].astype(np.float64) - float(ea[target, 1]))
+        # the 4k closest in time, one drawn at random per add (ties broken randomly)
+        m = min(len(cand), 4 * len(add_s) + 16)
+        near_t = cand[np.argpartition(dt, m - 1)[:m]] if m < len(cand) else cand
+        donors = [int(x) for x in rng.choice(near_t, size=len(add_s), replace=False)]
+        keep[donors] = False
     new_id = -np.ones(E, dtype=np.int64)
     new_id[keep] = np.arange(keep.sum())
     h = {"num_nodes": n, "edge_index": ei[:, keep], "edge_attr": ea[keep]}
+    for key in ("amt_mu", "amt_sd", "t_step"):
+        h[key] = g[key]
     if add_s:
-        k = len(add_s)
-        rows = ea[rng.integers(0, E, size=k)].copy()      # marginal of real traffic
-        rows[:, 0] = rng.normal(ea[:, 0].mean(), ea[:, 0].std(), size=k)
-        rows[:, 1] = np.clip(ea[target, 1] + rng.uniform(-0.01, 0.01, size=k), 0, 1)
+        if donors:
+            rows = ea[donors]
+        else:
+            # fallback (dense graphs, e.g. synthetic, where the 3-hop
+            # neighbourhood holds almost every account): new values with the
+            # data's amount repeat statistics, time near t's, other columns
+            # from a real row (insertion check covers this path on synthetic)
+            import valuespace as vs
+            k = len(add_s)
+            z, _ = vs.sample_amount_features(g, rng, k)
+            rows = vs.new_rows(g, rng, ea[target, 1] + rng.uniform(-0.01, 0.01, size=k), z=z)
         h["edge_index"] = np.concatenate([h["edge_index"], np.array([add_s, add_d])], 1)
         h["edge_attr"] = np.concatenate([h["edge_attr"], rows.astype(np.float32)], 0)
     return h, touched, new_id
 
 
 def random_local_edits(g, target, size, rng):
-    """Null model: `size` random local deletions/additions (same locality rules)."""
+    """Null model: random local edits of total cost `size`, drawn from EVERY
+    edit form a candidate may use (round 2, B-F1: the old null model never
+    proposed reverse payments d->s or rewires, so an explainer keyed to those
+    forms escaped it): delete, add s->v, add v->d, add d->s, add v->s, add d->v,
+    rewire (cost 2)."""
     from graphops import node_hops
     ei = g["edge_index"]
     s, d = int(ei[0, target]), int(ei[1, target])
-    near1 = node_hops(g, [s, d], 1)
-    near2 = np.flatnonzero(node_hops(g, [s, d], LOCAL_HOPS))
+    near1 = node_hops(g, [s, d], DEL_HOPS)
+    near2 = np.flatnonzero(node_hops(g, [s, d], ADD_HOPS))
+    near2 = near2[(near2 != s) & (near2 != d)]
     local = np.flatnonzero(near1[ei[0]] | near1[ei[1]])
     local = local[local != target]
-    edits = []
-    for _ in range(size):
-        if rng.random() < 0.5 and len(local):
+    edits, used, cost = [], set(), 0
+    for _ in range(4 * size + 4):
+        if cost >= size:
+            break
+        kind = rng.integers(7)
+        if kind == 0 and len(local):
             e = int(rng.choice(local))
-            if all(x.get("e") != e for x in edits):
-                edits.append({"op": "del", "e": e})
+            if e not in used:
+                used.add(e); edits.append({"op": "del", "e": e}); cost += 1
+        elif kind == 1 and cost + 2 <= size and len(local) and len(near2):
+            e, v = int(rng.choice(local)), int(rng.choice(near2))
+            if e not in used and v not in (ei[0, e], ei[1, e]):
+                used.add(e); edits.append({"op": "rewire", "e": e, "v": v}); cost += 2
+        elif kind == 2 and s != d:                  # IBM has self-transfers (s == d)
+            edits.append({"op": "add", "u": d, "v": s}); cost += 1
+        elif len(near2):
+            v = int(rng.choice(near2))
+            u, w = [(s, v), (v, d), (v, s), (d, v)][int(rng.integers(4))]
+            if u == w:
                 continue
-        v = int(rng.choice(near2))
-        if v not in (s, d):
-            edits.append({"op": "add", "u": s, "v": v} if rng.random() < 0.5
-                         else {"op": "add", "u": v, "v": d})
-    return edits or [{"op": "add", "u": s, "v": int(rng.choice(near2[near2 != s]))}]
+            edits.append({"op": "add", "u": int(u), "v": int(w)}); cost += 1
+    if not edits:
+        v = int(rng.choice(near2)) if len(near2) else (d if d != s else None)
+        edits = [{"op": "add", "u": s, "v": v}] if v is not None and v != s else []
+    return edits
 
 
 def cluster_bootstrap_ci(y, p, clusters, n_boot=300, seed=0):

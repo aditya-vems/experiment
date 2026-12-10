@@ -36,8 +36,16 @@ def main():
     with open(LEDGER) as f:
         for line in f:
             e = json.loads(line)
-            if e.get("event") or "source" not in e:      # seal / final_check records
-                run.log({f"event/{e['event']}": 1}, step=step)
+            ev = e.get("event")
+            if ev == "final_check":                       # mirror holdout / seed results
+                m = e.get("metrics", {})
+                pre = f"final/{e.get('kind')}/{e.get('split')}/"
+                run.log({pre + k: v for k, v in m.items()
+                         if isinstance(v, (int, float)) and not isinstance(v, bool)}, step=step)
+                step += 1
+                continue
+            if ev or "source" not in e:                   # seal / halt / unreadable program
+                run.log({f"event/{ev or 'no_source'}": 1}, step=step)
                 step += 1
                 continue
             m = e.get("metrics", {})

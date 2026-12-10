@@ -50,7 +50,10 @@ def load_full(csv_path: str, patterns_path: str) -> dict:
     n_raw = len(df)
     df = df[df.ts < CUTOFF].reset_index(drop=True)      # 'YYYY/MM/DD HH:MM' sorts lexically
     y = df.y.astype(np.int64).to_numpy()
-    t = pd.to_datetime(df.ts, format="%Y/%m/%d %H:%M").astype("int64").to_numpy() / 1e9
+    # seconds since the epoch, explicitly (pandas may store datetimes in s, us or
+    # ns; a wrong unit once made t_step 1000x too large: prepare caught it)
+    t = ((pd.to_datetime(df.ts, format="%Y/%m/%d %H:%M") - pd.Timestamp("1970-01-01"))
+         // pd.Timedelta(seconds=1)).to_numpy().astype(np.float64)
     accts = pd.concat([df.fb + "_" + df.fa, df.tb + "_" + df.ta])
     codes, names = pd.factorize(accts)
     E = len(df)
@@ -77,9 +80,11 @@ def load_full(csv_path: str, patterns_path: str) -> dict:
 
     amt = df.amt_p.astype(np.float64).to_numpy()
     la = np.log1p(amt)
+    amt_mu, amt_sd = float(la.mean()), float(la.std() + 1e-8)
     ea = np.zeros((E, 10), dtype=np.float32)
-    ea[:, 0] = (la - la.mean()) / (la.std() + 1e-8)
+    ea[:, 0] = (la - amt_mu) / amt_sd
     ea[:, 1] = (t - t.min()) / (t.max() - t.min())
+    t_step = 60.0 / float(t.max() - t.min())       # timestamps are whole minutes
     fmt = df.fmt.map({f: i for i, f in enumerate(FORMATS)}).to_numpy()
     if np.isnan(fmt.astype(float)).any():
         raise ValueError("unknown payment format")
@@ -92,7 +97,8 @@ def load_full(csv_path: str, patterns_path: str) -> dict:
              "split_cut_t": [float(q[0]), float(q[1])]}
     return {"num_nodes": int(len(names)), "edge_index": np.stack([src, dst]),
             "edge_attr": ea, "y": y, "pattern_id": pattern_id,
-            "account_names": np.asarray(names, dtype=str), "cut": q, "stats": stats}
+            "account_names": np.asarray(names, dtype=str), "cut": q, "stats": stats,
+            "amt_mu": np.float64(amt_mu), "amt_sd": np.float64(amt_sd), "t_step": np.float64(t_step)}
 
 
 def split_masks_cut(ts, cut):
@@ -154,7 +160,8 @@ def induced(G, sel: np.ndarray) -> dict:
     pid = G["pattern_id"][idx]
     return {"num_nodes": np.int64(sel.sum()), "edge_index": new[ei[:, idx]],
             "edge_attr": G["edge_attr"][idx], "y": G["y"][idx], "pattern_id": pid,
-            "source_edge": idx.astype(np.int64)}
+            "source_edge": idx.astype(np.int64),
+            "amt_mu": G["amt_mu"], "amt_sd": G["amt_sd"], "t_step": G["t_step"]}
 
 
 def build_subgraph(G, allowed, target_edges, seed, adj, cap=8, tol=0.15):
