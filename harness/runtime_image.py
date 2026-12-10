@@ -110,9 +110,10 @@ def build(expected: dict, sbinit_path: str) -> dict:
     os.makedirs(os.path.join(IMAGE, "sbin"))
     shutil.copy2(sbinit_path, os.path.join(IMAGE, "sbin", "sbinit"))
     py = os.path.join(IMAGE, "py", "bin", "python3.12")
-    subprocess.run([py, "-I", "-m", "compileall", "-q", "-j", "4", os.path.join(IMAGE, "site"),
+    # fixed hash seed: set-constant order in .pyc otherwise varies between builds
+    subprocess.run([py, "-s", "-P", "-m", "compileall", "-q", "-j", "4", os.path.join(IMAGE, "site"),
                     os.path.join(IMAGE, "py", "lib", "python3.12"), os.path.join(IMAGE, "harness")],
-                   check=False, capture_output=True)
+                   check=False, capture_output=True, env={"PYTHONHASHSEED": "0", "PATH": "/usr/bin:/bin"})
     subprocess.run(["chmod", "-R", "a+rX,go-w", IMAGE], check=True)
     subprocess.run(["mount", "-o", "remount,ro,nosuid,nodev", IMAGE], check=True)
     stamp = {"image_digest": tree_digest(IMAGE, include_pyc=True), "sources": expected}
