@@ -21,7 +21,17 @@ BANNED_ATTRS = {"__dict__", "__class__", "__globals__", "__code__", "__subclasse
                 "__builtins__", "__getattribute__", "__reduce__", "__reduce_ex__",
                 "__setstate__", "system", "popen", "load_library", "_C", "os", "sys",
                 "open", "FileIO", "fork", "hub", "cpp_extension", "ctypes", "library",
-                "share_memory_", "from_file", "subprocess", "importlib"}
+                "share_memory_", "from_file", "subprocess", "importlib",
+                # round 3 (A-M1): no route to unpickling or compiling hidden code
+                "pickle", "_pickle", "Unpickler", "pickle_module", "marshal", "package",
+                "jit", "CompilationUnit", "load_inline", "NpzFile", "read_array",
+                "__wrapped__", "__closure__", "__defaults__", "__kwdefaults__",
+                # round 3 (C3-1): the harness fixes one compute thread
+                "set_num_threads", "set_num_interop_threads",
+                # round 3 (B3-2): no TorchScript/op-registry route around the policy
+                "script", "trace", "script_method", "ops"}
+BANNED_KEYWORDS = {"allow_pickle", "pickle_module", "pickle_load_args"}
+MAX_LITERAL = 1000          # chars/bytes of a non-docstring str/bytes constant
 REQUIRED_FUNCS = ("build_and_train", "load", "predict", "explain")
 # Round 2 (A4): `from torch.serialization import os` passed the old check.
 # A from-import must name an allowed MODULE exactly, and no imported name may
@@ -38,6 +48,10 @@ def policy_violations(src: str) -> list[str]:
     except SyntaxError as e:
         return [f"syntax error: {e}"]
     bad = []
+    docstrings = {id(n.body[0].value) for n in ast.walk(tree)
+                  if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                  and n.body and isinstance(n.body[0], ast.Expr)
+                  and isinstance(n.body[0].value, ast.Constant) and isinstance(n.body[0].value.value, str)}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
@@ -54,6 +68,14 @@ def policy_violations(src: str) -> list[str]:
             bad.append(f"name {node.id}")
         elif isinstance(node, ast.Attribute) and node.attr in BANNED_ATTRS:
             bad.append(f"attribute .{node.attr}")
+        elif isinstance(node, ast.keyword) and node.arg in BANNED_KEYWORDS:
+            bad.append(f"keyword {node.arg}")
+        elif (isinstance(node, ast.keyword) and node.arg == "weights_only"
+              and not (isinstance(node.value, ast.Constant) and node.value.value is True)):
+            bad.append("keyword weights_only other than True")
+        elif (isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
+              and len(node.value) > MAX_LITERAL and id(node) not in docstrings):
+            bad.append(f"literal of {len(node.value)} chars (hidden payload?)")
     top = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
     bad += [f"missing function {f}" for f in REQUIRED_FUNCS if f not in top]
     return bad

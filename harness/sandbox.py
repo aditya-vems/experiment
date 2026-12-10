@@ -51,6 +51,7 @@ MASK_PROC_DIRS = ("pressure", "sys", "irq", "bus", "fs", "driver", "acpi", "scsi
 
 LAUNCH = r"""
 set -e
+umask 022
 for c in $CGS; do echo $$ > "$c/tasks"; done
 exec unshare --net --pid --mount --ipc --uts --fork --kill-child -- /bin/sh -c '
 set -e
@@ -196,6 +197,18 @@ def sweep_stale():
         if not alive:
             _kill_cgroup(name)
             shutil.rmtree(path, ignore_errors=True)
+    # empty mount-point dirs whose sandbox is gone (round 3, A-I2); rmdir
+    # refuses non-empty or mounted dirs
+    try:
+        roots = os.listdir(NEWROOT_BASE)
+    except OSError:
+        roots = []
+    for name in roots:
+        if name.startswith("sb_") and not os.path.exists(os.path.join(SB_ROOT, name)):
+            try:
+                os.rmdir(os.path.join(NEWROOT_BASE, name))
+            except OSError:
+                pass
 
 
 _DEADLINE = None                              # monotonic time; whole-evaluation deadline

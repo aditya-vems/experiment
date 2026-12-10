@@ -21,6 +21,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <grp.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,9 @@
 #include <unistd.h>
 
 static void die(const char *what) { perror(what); _exit(111); }
+
+#define NS_FLAGS (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | \
+                  CLONE_NEWUTS | CLONE_NEWCGROUP | 0x00000080 /* CLONE_NEWTIME */)
 
 static const int DENY[] = {
     SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, SYS_perf_event_open,
@@ -50,11 +54,12 @@ static const int DENY[] = {
     SYS_reboot, SYS_sethostname, SYS_setdomainname, SYS_fsopen, SYS_fsmount,
     SYS_fsconfig, SYS_fspick, SYS_move_mount, SYS_open_tree, SYS_mount_setattr,
     SYS_pidfd_getfd, SYS_kcmp,
+    SYS_fallocate,              /* round 3 (A-L1): reserving host disk past RLIMIT_FSIZE */
 };
 
 static void install_seccomp(void) {
     size_t n = sizeof(DENY) / sizeof(DENY[0]);
-    struct sock_filter *f = calloc(2 * n + 8, sizeof(*f));   /* 2 per denied call + 7 */
+    struct sock_filter *f = calloc(2 * n + 16, sizeof(*f));  /* 2 per denied call + 14 */
     size_t i = 0;
     f[i++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
     f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0);
@@ -63,6 +68,16 @@ static void install_seccomp(void) {
     /* x32 ABI: syscall numbers with bit 30 set are killed */
     f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
     f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    /* round 3 (A-M2): no new namespaces. clone3 passes its flags in memory
+       seccomp cannot read: ENOSYS makes libc fall back to clone, whose flags
+       (register arg0) are checked here */
+    f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
+    f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+    f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 0, 4);
+    f[i++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, NS_FLAGS, 0, 1);
+    f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     for (size_t k = 0; k < n; k++) {
         f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)DENY[k], 0, 1);
         f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
@@ -107,10 +122,13 @@ int main(int argc, char **argv) {
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) die("dumpable");
     install_seccomp();
 
+    /* round 3 (A-L4): no -I, so that PYTHONHASHSEED=0 applies (equal string
+       hashing in every sandbox); -I's other effects are kept by -P -s and by
+       this fully explicit environment */
     char *const env[] = {"PATH=/rt/py/bin", "HOME=/tmp", "TMPDIR=/tmp", "LC_ALL=C.UTF-8",
-                         "OMP_NUM_THREADS=2", "MKL_NUM_THREADS=2", "PYTHONDONTWRITEBYTECODE=1",
-                         "PYTHONHASHSEED=0", NULL};
-    char *const args[] = {"/rt/py/bin/python3.12", "-I", "-S", "-B", "/rt/harness/sbstart.py",
+                         "OMP_NUM_THREADS=1", "MKL_NUM_THREADS=1", "OMP_WAIT_POLICY=PASSIVE", "PYTHONDONTWRITEBYTECODE=1",
+                         "PYTHONHASHSEED=0", "TORCH_FORCE_WEIGHTS_ONLY_LOAD=1", NULL};
+    char *const args[] = {"/rt/py/bin/python3.12", "-P", "-s", "-S", "-B", "/rt/harness/sbstart.py",
                           "/work/candidate.py", (char *)role, NULL};
     execve(args[0], args, env);
     die("execve");

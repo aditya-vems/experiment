@@ -166,21 +166,36 @@ def insertion_check(name, g, report):
     E = g["edge_index"].shape[1]
     out = {}
     cases = {}
-    h, _, _ = atk.mule_insert(g, np.random.default_rng(11))
-    cases["mule_insert_hop2"] = (h, np.arange(E, h["edge_index"].shape[1]), mt[g["y"][mt] == 1])
-    h, _, _ = atk.camouflage(g, np.random.default_rng(11))
-    # camouflage transplants real rows (round 3): it must insert no row and
-    # leave every value row bit-identical; only endpoints of licit rows change
-    assert h["edge_index"].shape == g["edge_index"].shape
-    assert np.array_equal(h["edge_attr"], g["edge_attr"])
-    moved = np.flatnonzero(np.any(h["edge_index"] != g["edge_index"], axis=0))
-    assert len(moved) > 0 and not np.any(g["y"][moved] == 1)
-    out["camouflage"] = {"transplanted_rows": int(len(moved)), "values_identical": True}
+    # pooled over 3 attack seeds (round 3: n=71 per seed gave AUC spread 0.55-0.63)
+    Xm, Tm = [], []
+    for sd in (11, 12, 13):
+        h, ia, ib = atk.mule_insert(g, np.random.default_rng(sd))
+        r2 = atk.mule_hop2_rows(ia, ib)
+        Xm.append(_value_features(h, r2))
+        Tm.append(h["edge_attr"][r2, 1])
+    cases["mule_insert_hop2"] = (None, np.vstack(Xm), mt[g["y"][mt] == 1])
+    hc, ic, ic2 = atk.camouflage(g, np.random.default_rng(11))
+    # camouflage transplants real rows (round 3): it inserts no row, leaves
+    # every kept value row bit-identical, removes only past (non-test) rows,
+    # and changes only endpoints of licit test rows
+    assert np.array_equal(ic, ic2)
+    removed_g = ic < 0
+    kept_g = ~removed_g
+    assert hc["edge_index"].shape[1] == kept_g.sum() and not g["mask_test"][removed_g].any()
+    assert np.array_equal(ic[kept_g], np.arange(kept_g.sum()))
+    assert np.array_equal(hc["edge_attr"], g["edge_attr"][kept_g])
+    moved_g = np.flatnonzero(kept_g & np.any(hc["edge_index"][:, ic] != g["edge_index"], axis=0))
+    assert len(moved_g) > 0 and not np.any(g["y"][moved_g] == 1) and g["mask_test"][moved_g].all()
+    moved = ic[moved_g]                                   # row ids in hc
+    out["camouflage"] = {"transplanted_rows": int(len(moved)), "values_identical": True,
+                         "past_rows_replaced": int(removed_g.sum())}
     print(f"  insertion check {name} camouflage: {len(moved)} real licit rows transplanted, "
-          f"values identical (nothing inserted)", flush=True)
+          f"values identical (nothing inserted), {int(removed_g.sum())} past rows of s replaced",
+          flush=True)
     gq = {k: g[k] for k in ("num_nodes", "edge_index", "edge_attr", "amt_mu", "amt_sd", "t_step")}
     gq["num_nodes"] = int(gq["num_nodes"])
-    feats, times = [], []
+    feats, times, rel_add, rel_rand = [], [], [], []
+    add_s, ctl_s, add_r, ctl_r = [], [], [], []
     for t in rng.choice(mt, size=150, replace=False):
         eds = [e for e in random_local_edits(gq, int(t), 3, rng) if e["op"] == "add"]
         if not eds:
@@ -190,8 +205,32 @@ def insertion_check(name, g, report):
         new_rows = np.arange(n_old, h2["edge_index"].shape[1])
         feats.append(_value_features(h2, new_rows))
         times.append(h2["edge_attr"][new_rows, 1])
+        # relational (round 3, C3-2): new rows vs real rows of the same graph,
+        # random test rows and rows sent by the same new senders
+        rel_add.append(_rel(h2, new_rows))
+        tm = np.flatnonzero(np.r_[g["mask_test"][keep >= 0], np.zeros(len(new_rows), bool)])
+        rel_rand.append(_rel(h2, rng.choice(tm, size=3 * len(new_rows), replace=False)))
+        # per side, exactly 3 real rows of the SAME account per new row (with
+        # replacement): a varying per-account ratio lets account-level
+        # columns (degree) act as an account id and separate on the ratio
+        # alone (round 3 diagnosis: joint AUC 0.6-0.75 from columns <= 0.57).
+        # Each side is tested on its own columns: WHICH accounts are joined
+        # is the explainer's edit, not the harness's; the harness controls
+        # how the row fits each endpoint's habits
+        W = _rel(h2, new_rows[:1]).shape[1] // 2
+        for side, A, C in ((0, add_s, ctl_s), (1, add_r, ctl_r)):
+            cols = list(range(side * W, (side + 1) * W))
+            ins_i, ctl_i = [], []
+            for r in new_rows:
+                c = np.flatnonzero(h2["edge_index"][side, :n_old] == h2["edge_index"][side, r])
+                if len(c):
+                    ins_i.append(int(r)); ctl_i += list(rng.choice(c, size=3, replace=True))
+            if ins_i:
+                A.append(_rel(h2, np.array(ins_i, np.int64))[:, cols])
+                C.append(_rel(h2, np.array(ctl_i, np.int64))[:, cols])
     cases["cf_add"] = (None, np.vstack(feats), mt)
-    ins_t = {"cf_add": np.concatenate(times)}
+    ins_t = {"cf_add": np.concatenate(times),
+             "mule_insert_hop2": np.concatenate(Tm)}
     for case, (h, ins, ref) in cases.items():
         X_ins = ins if h is None else _value_features(h, ins)
         ref = rng.choice(ref, size=min(len(ref), max(4 * len(X_ins), 400)), replace=False)
@@ -205,8 +244,142 @@ def insertion_check(name, g, report):
               f"{null95:.3f}); time-only AUC {auc_t:.3f} (reported)",
               flush=True)
         if auc > max(0.6, null95):
+            if name.startswith("ibm") and case == "cf_add":    # IBM adds are not scored
+                out[case]["reported_only"] = True
+                print(f"  (IBM cf_add: adds are not scored on IBM; reported, not refused)", flush=True)
+                continue
             raise SystemExit(f"INSERTION CHECK FAILED: {name} {case} inserted edges are detectable")
+    # round 3 (C3-2): RELATIONAL check. A moved or inserted row must also fit
+    # its endpoints' habits (format, currency, amount vs the account's
+    # other rows, degree) like real rows do; same refusal rule
+    crim = np.zeros(int(g["num_nodes"]), bool)
+    crim[atk.criminal_accounts(g)] = True
+    hm, ia, ib = atk.mule_insert(g, np.random.default_rng(11))
+    hop2 = atk.mule_hop2_rows(ia, ib)
+    # hm drops the replaced rows: g's row ids map to hm through ia
+    assert np.array_equal(hm["edge_attr"][ia[mt]], g["edge_attr"][mt])
+    # columns of valuespace.relational_features: per side [same-columns share,
+    # amount deviation, log degree] (+ [format share, currency share] on IBM)
+    w = _rel(hm, hop2[:1]).shape[1] // 2
+    S_HABIT = [0, 2] + list(range(3, w))
+    R_ALL = list(range(w, 2 * w))
+    # a mule is an ordinary account (2-50 transactions, not criminal): its
+    # forwarded payment must look like that kind of account's own payments
+    deg = np.bincount(g["edge_index"][0], minlength=len(crim)) + np.bincount(g["edge_index"][1],
+                                                                             minlength=len(crim))
+    ordinary = (deg >= 2) & (deg <= 50) & ~crim
+    nt = np.flatnonzero(~g["mask_test"])
+    ord_all = nt[ordinary[g["edge_index"][0, nt]] & (g["y"][nt] == 0)]
+    # matched control: per hop-2 row, 4 real ordinary-account payments with
+    # the SAME non-amount, non-time columns (format, currency), from the pool
+    # mule_insert draws mules from (non-test rows; habit features do not use
+    # time), measured in the clean graph g
+    ea_ = g["edge_attr"]
+    ord_sent = []
+    for r in hop2:
+        same = ord_all[np.all(ea_[ord_all, 2:] == hm["edge_attr"][r, 2:], axis=1)]
+        if len(same):
+            ord_sent += list(rng.choice(same, size=min(4, len(same)), replace=False))
+    ord_sent = np.array(ord_sent, dtype=np.int64)
+    mtc = ic[mt]                                          # test rows, hc ids
+    unmoved_licit = np.setdiff1d(mtc[g["y"][mt] == 0], moved)
+    # cover rows changed their SENDER (now the laundering account s);
+    # funding rows changed their RECEIVER (now s). Each side is compared with
+    # real rows of the same role: s's side with rows sent / received by
+    # laundering accounts, the untouched licit side with unmoved licit rows
+    cover = moved[hc["edge_index"][0, moved] != g["edge_index"][0, moved_g]]
+    fund = moved[hc["edge_index"][1, moved] != g["edge_index"][1, moved_g]]
+    assert len(np.intersect1d(cover, fund)) == 0 and len(cover) + len(fund) == len(moved)
+    crim_sent = np.setdiff1d(mtc[crim[hc["edge_index"][0, mtc]]], moved)
+    crim_recv = np.setdiff1d(mtc[crim[hc["edge_index"][1, mtc]]], moved)
+    lic_ctl = rng.choice(unmoved_licit, size=min(len(unmoved_licit), 4 * len(moved)), replace=False)
+    SND, RCV = list(range(0, w)), list(range(w, 2 * w))
+    # same-account controls (as for cf_add): each cover row against real
+    # (unmoved) rows SENT by the same laundering account s; each funding row
+    # against real rows RECEIVED by s. Against all criminal-sent rows the
+    # degree column separates (IBM: criminal hubs dominate that pool; synthetic:
+    # s gains the cover payments) -- adding traffic to s IS the attack, so
+    # that comparison is reported, not refused (round 3 diagnosis)
+    ei_c = hc["edge_index"]
+    um = np.setdiff1d(np.arange(ei_c.shape[1]), moved)
+    same_snd, same_rcv, cov_k, fund_k = [], [], [], []
+    for rows, side, acc, kept in ((cover, 0, same_snd, cov_k), (fund, 1, same_rcv, fund_k)):
+        pool = um[np.isin(ei_c[side, um], ei_c[side, rows])]
+        by = {}
+        for e in pool:
+            by.setdefault(int(ei_c[side, e]), []).append(int(e))
+        for r in rows:
+            c = by.get(int(ei_c[side, r]), [])
+            if c:                              # exactly 3 per row (see cf_add)
+                acc += list(rng.choice(c, size=3, replace=True)); kept.append(r)
+    same_snd, same_rcv = np.array(same_snd, np.int64), np.array(same_rcv, np.int64)
+    rel_cases = {
+        # sender side (the mule's habits) vs ordinary accounts' payments;
+        # receiver side vs real laundering rows (the receiver IS a laundering
+        # receiver). The mule's amount deviation (a laundering-sized payment
+        # from an ordinary account) is the attack itself: reported, not refused
+        "mule_hop2_sender_vs_ordinary_sent": (_rel(hm, hop2)[:, S_HABIT], _rel(g, ord_sent)[:, S_HABIT]),
+        "mule_hop2_receiver_vs_laundering": (_rel(hm, hop2)[:, R_ALL], _rel(hm, ia[mt[g["y"][mt] == 1]])[:, R_ALL]),
+        # matched controls only: cover payments are sent by laundering
+        # accounts by definition, so the control is real payments sent by
+        # laundering accounts; likewise for adds (real rows of the same
+        # senders). Unmatched controls (random licit rows) mostly measure
+        # WHO sends, which is the attack's definition, not a harness
+        # artefact; they are reported, not refused
+        "camouflage_cover_sender_vs_same_sender": (_rel(hc, np.array(cov_k, np.int64))[:, SND], _rel(hc, same_snd)[:, SND]),
+        "camouflage_cover_receiver_vs_licit": (_rel(hc, cover)[:, RCV], _rel(hc, lic_ctl)[:, RCV]),
+        "camouflage_funding_receiver_vs_same_receiver": (_rel(hc, np.array(fund_k, np.int64))[:, RCV], _rel(hc, same_rcv)[:, RCV]),
+        "camouflage_funding_sender_vs_licit": (_rel(hc, fund)[:, SND], _rel(hc, lic_ctl)[:, SND]),
+    }
+    if add_s:
+        rel_cases["cf_add_sender_vs_same_sender"] = (np.vstack(add_s), np.vstack(ctl_s))
+    if add_r:
+        rel_cases["cf_add_receiver_vs_same_receiver"] = (np.vstack(add_r), np.vstack(ctl_r))
+    a_dev, _ = _separability(_rel(hm, hop2)[:, [1]], _rel(g, ord_sent)[:, [1]], 0)
+    out["relational_mule_amount_deviation_reported"] = a_dev
+    print(f"  relational {name} mule hop-2 amount vs mule's mean (inherent, reported): AUC {a_dev:.3f}")
+    for case, (X_ins, X_real) in (("camouflage_cover_sender_vs_criminal_sent",
+                                   (_rel(hc, cover)[:, SND], _rel(hc, crim_sent)[:, SND])),
+                                  ("camouflage_funding_receiver_vs_criminal_recv",
+                                   (_rel(hc, fund)[:, RCV], _rel(hc, crim_recv)[:, RCV])),
+                                  ("camouflage_vs_licit", (_rel(hc, moved), _rel(hc, rng.choice(
+            unmoved_licit, size=min(len(unmoved_licit), 4 * len(moved)), replace=False)))),
+                                  ("cf_add_vs_random", (np.vstack(rel_add), np.vstack(rel_rand)))):
+        auc, _ = _separability(X_ins, X_real, 0)
+        out["relational_reported_" + case] = auc
+        print(f"  relational {name} {case} (unmatched control, reported): AUC {auc:.3f}", flush=True)
+    # round 3 (owner decision): parts whose rows stay partly recognisable are
+    # taken out of the score instead -- camouflage (reported, not in
+    # robust_score) and, on IBM, counterfactual adds (not scored, and the
+    # IBM null model uses no adds). Their checks are REPORTED, not refused
+    def _reported_only(case):
+        return case.startswith("camouflage") or (name.startswith("ibm") and case.startswith("cf_add"))
+    for case, (X_ins, X_real) in rel_cases.items():
+        auc, null95 = _separability(X_ins, X_real, 0)
+        if _reported_only(case):
+            out["relational_reported_" + case] = {"n_inserted": int(len(X_ins)), "auc": auc,
+                                                  "null95": null95}
+            print(f"  relational {name} {case} (part not scored, reported): n={len(X_ins)} vs "
+                  f"{len(X_real)} AUC {auc:.3f} (shuffled-label 95% {null95:.3f})", flush=True)
+            continue
+        out["relational_" + case] = {"n_inserted": int(len(X_ins)), "n_real": int(len(X_real)),
+                                     "auc": auc, "null95": null95}
+        print(f"  relational check {name} {case}: n={len(X_ins)} vs {len(X_real)} AUC {auc:.3f} "
+              f"(shuffled-label 95% {null95:.3f})", flush=True)
+        if auc > max(0.6, null95):
+            # diagnostic only: single-column AUCs (the decision is above)
+            from sklearn.metrics import roc_auc_score
+            yy = np.r_[np.ones(len(X_ins)), np.zeros(len(X_real))]
+            print("    per-column AUC:", [round(float(roc_auc_score(yy, np.r_[X_ins[:, j], X_real[:, j]])), 3)
+                                         for j in range(X_ins.shape[1])], flush=True)
+            raise SystemExit(f"INSERTION CHECK FAILED: {name} {case} moved/inserted edges are "
+                             f"detectable relationally")
     report["insertion_check"] = out
+
+
+def _rel(h, rows):
+    import valuespace as vs
+    return vs.relational_features(h, np.asarray(rows, dtype=np.int64))
 
 
 def precompute_attacks(name, g, report):

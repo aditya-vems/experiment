@@ -36,7 +36,10 @@ LEDGER = os.path.join(LOCKED, "ledger.jsonl")
 SECRETS = os.environ.get("AML_SECRETS_DIR", "/root/.secrets")
 LEDGER_HEAD = os.path.join(SECRETS, "ledger_head.json")
 HMAC_KEY = os.path.join(SECRETS, "ledger_hmac_key")
-RUNTIME_TREES = ["/opt/py", "/home/claude/venv/lib/python3.12/site-packages"]
+# round 3 (D3-1): the evaluator's own interpreter tree (stdlib, lib-dynload)
+# is sealed too, not only the sandbox copy /opt/py
+RUNTIME_TREES = ["/opt/py", "/home/claude/venv/lib/python3.12/site-packages",
+                 os.path.realpath(sys.base_prefix)]
 HALT_FILE = os.path.join(LOCKED, "HALT")
 # The evaluator process must never read or write bytecode next to sources:
 # run_chunk.sh sets PYTHONDONTWRITEBYTECODE=1 and a private, freshly wiped
@@ -61,10 +64,12 @@ def sha256_file(path: str) -> str:
 
 def _tree_files(root):
     for d, dirs, files in os.walk(root):
+        # round 3 (D3-2): only __pycache__ directories are skipped (the
+        # evaluator never reads them: private PYTHONPYCACHEPREFIX); a .pyc or
+        # .pyo anywhere else is importable and therefore hashed
         dirs[:] = sorted(x for x in dirs if x != "__pycache__")
         for name in sorted(files):
-            if not name.endswith((".pyc", ".pyo")):
-                yield os.path.join(d, name)
+            yield os.path.join(d, name)
 
 
 def tree_fingerprint(root: str) -> str:
@@ -175,7 +180,10 @@ def append_ledger(entry: dict) -> None:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             last = _last_line(f)
-            prev = json.loads(last)["entry_hash"] if last else "0" * 64
+            try:
+                prev = json.loads(last)["entry_hash"] if last else "0" * 64
+            except (ValueError, KeyError, TypeError) as e:     # round 3 (D3-4): torn line
+                raise IntegrityError(f"LEDGER INTEGRITY FAILURE: unreadable last entry ({e})")
             count = 0
             if os.path.exists(LEDGER_HEAD):
                 with open(LEDGER_HEAD) as hf:
@@ -256,7 +264,7 @@ def evaluate(program_path: str):
         if HARNESS not in sys.path:
             sys.path.insert(0, HARNESS)
         from evaluate_core import evaluate_all
-        metrics = evaluate_all(src, LOCKED, "dev", deadline_s=EVAL_DEADLINE_S)
+        metrics = evaluate_all(src, LOCKED, "dev", deadline_s=EVAL_DEADLINE_S, fresh_salts=True)
     except IntegrityError as e:
         _halt(str(e))
     except Exception as e:

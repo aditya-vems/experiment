@@ -32,7 +32,8 @@ import torch  # noqa: E402
 
 import random  # noqa: E402
 
-torch.set_num_threads(2)
+torch.set_num_threads(1)              # round 3 (C3-1): no spin-waiting thread pairs
+torch.set_num_interop_threads(1)
 
 
 def _seed(seed):

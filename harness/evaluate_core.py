@@ -37,7 +37,8 @@ import valuespace as vs
 from valuespace import balance_violation
 from graphops import edges_touching, node_hops, relabel, unpermute
 from metrics import (KAPPA, THRESH, EditError, apply_edits, atex_plausibility, edit_cost, roc_auc,
-                     cluster_bootstrap_ci, ece, plausibility, pr_auc, random_local_edits)
+                     cluster_bootstrap_ci, ece, matched_null_edits, plausibility, pr_auc,
+                     random_local_edits)
 import sandbox as sbx
 from sandbox import DeadlineExceeded, Sandbox, SandboxError, graph_arrays, train_arrays
 from static_checks import maintainability, policy_violations
@@ -47,10 +48,14 @@ TRAIN_BUDGET_S = 200.0         # CPU seconds of the whole training process
 TRAIN_CPU_LIMIT_S = 1.25 * TRAIN_BUDGET_S + 30   # enforced from the cgroup
 TRAIN_TIMEOUT_S = 400.0        # wall-clock safety net only
 GATE_LIFT = 3.0                # detection factor reaches 1 at 3x the base rate
+LIFT_FULL = 50.0               # round 3 (C3-4): explain/robust credit grows with log lift up to 50x
 PREDICT_TIMEOUT_S = 60.0
 EXPLAIN_TIMEOUT_S = 20.0
 N_TARGETS = 32                 # 128 in the final check
 N_NULL = 8
+# round 3 (noise): the null rates on half the targets (16) varied 0.15-0.50
+# between identical baseline runs; now every target, up to 64 (final check)
+N_NULL_MAX = 64
 ADAPTIVE_TRIES = 4
 COLLATERAL_MAX = 0.02          # mean |dp| allowed on far-away test edges
 MAX_MODEL_BYTES = 64 * 2**20
@@ -157,7 +162,8 @@ FINAL_SEEDS = (101, 102, 103, 104, 105)
 
 
 def evaluate_all(src: str, locked_dir: str, split: str = "dev", deadline_s: float | None = None,
-                 datasets=OPT_DATASETS, seed: int = TRAIN_SEED, n_targets: int = N_TARGETS) -> dict:
+                 datasets=OPT_DATASETS, seed: int = TRAIN_SEED, n_targets: int = N_TARGETS,
+                 fresh_salts: bool = False) -> dict:
     """Score on the given benchmarks; the optimised score is their mean.
     Per-dataset metrics are kept under '<ds>/...'; unprefixed keys are means
     over datasets (only finite values). If the whole evaluation exceeds
@@ -166,7 +172,8 @@ def evaluate_all(src: str, locked_dir: str, split: str = "dev", deadline_s: floa
     sbx.set_deadline(deadline_s)
     try:
         for ds in datasets:
-            per[ds] = evaluate_source(src, locked_dir, f"{ds}_{split}", seed=seed, n_targets=n_targets)
+            per[ds] = evaluate_source(src, locked_dir, f"{ds}_{split}", seed=seed, n_targets=n_targets,
+                                      fresh_salts=fresh_salts)
             if sbx.deadline_passed():
                 raise DeadlineExceeded("evaluation deadline passed")
     except DeadlineExceeded as e:
@@ -216,11 +223,14 @@ def _platt(p, y):
 
 
 def evaluate_source(src: str, locked_dir: str, data: str = "ibm_dev", seed: int = TRAIN_SEED,
-                    n_targets: int = N_TARGETS) -> dict:
+                    n_targets: int = N_TARGETS, fresh_salts: bool = False) -> dict:
     t_start = time.time()
     _QRNG[0] = np.random.default_rng(secrets.randbits(128))
     ds, split = data.split("_", 1)
-    rng = np.random.default_rng(SEED)
+    # round 3 (C3-6): during evolution every harness choice (explanation
+    # targets, null edits, attack probes) is drawn afresh per evaluation, so
+    # selection cannot specialise to one fixed draw; the final check is seeded
+    rng = np.random.default_rng(secrets.randbits(64) if fresh_salts else [SEED, int(seed)])
     res = {"program_sha256": hashlib.sha256(src.encode()).hexdigest()}
 
     bad = policy_violations(src)
@@ -233,7 +243,11 @@ def evaluate_source(src: str, locked_dir: str, data: str = "ibm_dev", seed: int 
     # every transaction's values are jittered per evaluation (valuespace.jitter);
     # training and queries use different salts, so no query row equals a
     # training row exactly (round 2, B-F2/F3)
-    salt_train, salt_eval = _salts(seed)
+    # round 3 (D3-6): during evolution (fresh_salts) the salts are OS-random
+    # per evaluation, so selection cannot adapt to one jitter realisation;
+    # the final check uses salts derived from its seeds (reproducible)
+    salt_train, salt_eval = ((secrets.randbits(32), secrets.randbits(32)) if fresh_salts
+                             else _salts(seed))
     g = vs.jitter(g0, salt_eval)
     mt = g["mask_test"]
     yt = g["y"][mt]
@@ -253,10 +267,10 @@ def evaluate_source(src: str, locked_dir: str, data: str = "ibm_dev", seed: int 
     model_arr = out.get("model")
     if model_arr is None or model_arr.ndim != 1:
         return _fail("train returned no model", **res)
-    if model_arr.size > MAX_MODEL_BYTES:
-        return _fail(f"model too large: {model_arr.size} bytes", **res)
+    if model_arr.nbytes > MAX_MODEL_BYTES:                  # round 3 (A-L3): bytes, not elements
+        return _fail(f"model too large: {model_arr.nbytes} bytes", **res)
     res["train_wall_s"] = r["wall"]
-    res["model_bytes"] = int(model_arr.size)
+    res["model_bytes"] = int(model_arr.nbytes)
     res["model_sha256"] = hashlib.sha256(model_arr.tobytes()).hexdigest()
 
     try:
@@ -297,8 +311,13 @@ def evaluate_source(src: str, locked_dir: str, data: str = "ibm_dev", seed: int 
         for name, v in robust.items():
             res[f"attack_{name}"] = v
         clean = max(res["clean_pr_auc"], 1e-6)
-        res["robust_pr_auc"] = float(np.mean(list(robust.values())))
-        res["worst_attack_pr_auc"] = float(min(robust.values()))
+        # round 3 (owner decision): camouflage is REPORTED, not scored. Its
+        # moved rows stay partly recognisable relationally (prepare.py
+        # insertion check: IBM funding rows AUC 0.61-0.75, synthetic cover
+        # rows 0.61), so a detector could earn robustness by spotting them
+        scored = {a: v for a, v in robust.items() if a not in atk.REPORTED_ONLY}
+        res["robust_pr_auc"] = float(np.mean(list(scored.values())))
+        res["worst_attack_pr_auc"] = float(min(scored.values()))
         # transfer/black-box attacks under Paper 1's threat model; NOT Paper 1's
         # white-box PR-BCD (round 2, C-H5): an upper bound on robustness
         res["transfer_rewire_pr_auc"] = float(np.mean([robust[a] for a in atk.PAPER1]))
@@ -308,16 +327,17 @@ def evaluate_source(src: str, locked_dir: str, data: str = "ibm_dev", seed: int 
         # only a detector well above chance can earn it
         retention = (0.5 * np.clip(res["robust_pr_auc"] / clean, 0, 1)
                      + 0.5 * np.clip(res["worst_attack_pr_auc"] / clean, 0, 1))
-        res["robust_score"] = float(retention * np.clip((res["clean_lift"] - 1) / 9, 0, 1))
+        res["robust_score"] = float(retention * _det(res["clean_lift"]))
 
         # 4. explanations ------------------------------------------------------------
-        res.update(_explain(src, model_arr, g, p_clean, rng, cal, n_targets))
+        res.update(_explain(src, model_arr, g, p_clean, rng, cal, n_targets,
+                            adds_scored=not data.startswith("ibm")))
     except SandboxError as e:
         return _fail(f"oracle: {e}", **res)
 
     # an explanation of a useless detector is worth little (lift-based, so the
     # factor means the same on datasets with different base rates)
-    det = float(np.clip((res["clean_lift"] - 1) / 9, 0, 1))
+    det = _det(res["clean_lift"])
     res["explain_score"] = float(res.get("explain_score", 0.0) * det)
 
     # 5. scalability -----------------------------------------------------------------
@@ -336,6 +356,13 @@ def evaluate_source(src: str, locked_dir: str, data: str = "ibm_dev", seed: int 
     res["combined_score"] = float(combined * gate)
     res["eval_s"] = time.time() - t_start
     return res
+
+
+def _det(lift):
+    """Round 3 (C3-4): credit for detection quality, log-scaled: 0 at chance,
+    1 from LIFT_FULL x the base rate (was linear and saturated at lift 10,
+    which a logistic regression on edge features alone reaches on IBM)."""
+    return float(np.clip(np.log(max(lift, 1.0)) / np.log(LIFT_FULL), 0, 1))
 
 
 def _adaptive_rewire(src, model_arr, g, p_clean, rng):
@@ -385,7 +412,14 @@ def _pick_targets(g, p_clean, rng, n_targets=N_TARGETS):
     return order
 
 
-def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGETS):
+def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGETS,
+             adds_scored=True):
+    """adds_scored=False (IBM, round 3 owner decision): a counterfactual
+    containing an added transaction counts as a FAILED explanation in the
+    score (flips, fidelity, size, plausibility); the atex_* metrics are
+    unchanged. Harness-added rows stay partly recognisable on IBM (insertion
+    check AUC 0.60-0.74), so a detector could 'flip' on them by spotting the
+    harness row rather than reacting to the money flow."""
     gq = unlabelled(g)
     targets = _pick_targets(g, p_clean, rng, n_targets)
     res = {"explain_targets": len(targets)}
@@ -394,9 +428,9 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
     mt = g["mask_test"]
     flips, fids, size_s, pl_s, sizes_ok, pl_ok = [], [], [], [], [], []
     atex_flip, atex_fid, atex_size, atex_pl = [], [], [], []   # paper-exact (Appendix A.5)
-    atex_fid_cal, bal, recipe = [], [], []
+    atex_fid_cal, bal, recipe, incl_recipe = [], [], [], []
     crim = set(atk.criminal_accounts(g).tolist())
-    walls, cpus, errors, collateral_fail = [], [], [], 0
+    walls, cpus, errors, collateral_fail, n_add_excluded = [], [], [], 0, 0
     proposals = {}
     ex = Sandbox(src, "explain")
     try:
@@ -441,7 +475,7 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
     # if the decision flips AND far-away predictions are left alone (round 2,
     # V-3/V-4: every reported and scored metric uses valid CFs only; the raw
     # paper-style numbers are kept as *_unfiltered for transparency)
-    edit_rng = np.random.default_rng(SEED + 1)
+    edit_rng = np.random.default_rng(int(rng.integers(2**62)))
     raw_flip, raw_fid = [], []
     for t in targets:
         p0 = p_clean[t]
@@ -453,7 +487,7 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
                 errors.append(str(e)[:100])
             flips.append(0.0); fids.append(0.0); size_s.append(0.0); pl_s.append(0.0)
             atex_flip.append(0.0); atex_fid.append(0.0); atex_fid_cal.append(0.0)
-            raw_flip.append(0.0); raw_fid.append(0.0)
+            raw_flip.append(0.0); raw_fid.append(0.0); recipe.append(0.0); incl_recipe.append(0.0)
             continue
         p = one_shot(src, model_arr, h, rng)
         p1 = p[new_id[t]]
@@ -464,19 +498,31 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
         else:
             ok = bool(p1 < THRESH)
         raw_flip.append(float(p1 < THRESH)); raw_fid.append(float(p0 - p1))
-        flips.append(float(ok))
+        # round 3 (D3-3): an explanation that is an evasion recipe (flow-
+        # preserving edits the launderer controls still flip) is a per-target
+        # FAILURE in the score and in the atex_* metrics; the paper-style count
+        # including recipes is reported as atex_misclassification_incl_recipe
+        rec = _recipe_flip(src, model_arr, gq, t, proposals[t], crim, edit_rng, rng) if ok else 0.0
+        recipe.append(rec)
+        incl_recipe.append(float(ok))
+        ok = ok and not rec
+        has_add = any(isinstance(e, dict) and e.get("op") == "add" for e in proposals[t])
+        if ok and has_add and not adds_scored:
+            n_add_excluded += 1
+        ok_s = ok and (adds_scored or not has_add)        # used by the score only
+        flips.append(float(ok_s))
         atex_flip.append(float(ok))
         atex_fid.append(float(p0 - p1) if ok else 0.0)
         atex_fid_cal.append(c0 - c1 if ok else 0.0)
-        fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) if ok else 0.0)
+        fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) if ok_s else 0.0)
         if ok:
-            recipe.append(_recipe_flip(src, model_arr, gq, t, proposals[t], crim, edit_rng, rng))
             n_ed = edit_cost(proposals[t])
             atex_size.append(n_ed)
             atex_pl.append(atex_plausibility(gq, h, touched))
             bal.append(balance_violation(gq, h, touched))
             pl = plausibility(gq, h, touched)
             sizes_ok.append(n_ed); pl_ok.append(pl)
+        if ok_s:
             size_s.append(1 - (n_ed - 1) / KAPPA); pl_s.append(pl)
         else:
             size_s.append(0.0); pl_s.append(0.0)
@@ -484,9 +530,11 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
     # null model: random local edits of the same cost, every edit form; its
     # flip rate AND its calibrated fidelity are subtracted (round 2, V-6)
     null_flips, null_fids = [], []
-    for t in targets[:max(N_NULL, len(targets) // 2)]:
+    for t in targets[:max(N_NULL, min(len(targets), N_NULL_MAX))]:
         size = edit_cost(proposals[t]) if t in proposals else 2
-        edits = random_local_edits(gq, t, max(1, size), edit_rng)
+        edits = random_local_edits(gq, t, max(1, size), edit_rng, allow_add=adds_scored)
+        if not edits:
+            continue
         try:
             h, touched, new_id = apply_edits(gq, t, edits, edit_rng)
         except EditError:
@@ -498,27 +546,64 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
         c0, c1 = float(cal(np.array([p_clean[t]]))[0]), float(cal(np.array([p1]))[0])
         null_flips.append(float(ok))
         null_fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) if ok else 0.0)
+    # round 3 (B3-1): a second null MATCHED to each proposal (same edit forms,
+    # hop distances and time-proximity quartiles, random otherwise); the
+    # larger of the two null rates is subtracted
+    m_flips, m_fids = [], []
+    for t in [t for t in targets if t in proposals][:max(N_NULL, min(len(targets), N_NULL_MAX))]:
+        edits = matched_null_edits(gq, t, proposals[t], edit_rng)
+        if not edits:
+            m_flips.append(0.0); m_fids.append(0.0)
+            continue
+        try:
+            h, touched, new_id = apply_edits(gq, t, edits, edit_rng)
+        except EditError:
+            m_flips.append(0.0); m_fids.append(0.0)
+            continue
+        p = one_shot(src, model_arr, h, rng)
+        p1 = p[new_id[t]]
+        ok = bool(p1 < THRESH) and _collateral_ok(
+            p, p_clean, new_id, mt & ~edges_touching(gq, node_hops(gq, touched, 2)))
+        c0, c1 = float(cal(np.array([p_clean[t]]))[0]), float(cal(np.array([p1]))[0])
+        m_flips.append(float(ok))
+        m_fids.append(float(np.clip((c0 - c1) / c0, 0, 1)) if ok else 0.0)
     v = float(np.mean(flips))
-    v0 = float(np.mean(null_flips)) if null_flips else 0.0
+    v0_rand = float(np.mean(null_flips)) if null_flips else 0.0
+    v0_match = float(np.mean(m_flips)) if m_flips else 0.0
+    v0 = max(v0_rand, v0_match)
     f = float(np.mean(fids))
-    f0 = float(np.mean(null_fids)) if null_fids else 0.0
+    f0 = max(float(np.mean(null_fids)) if null_fids else 0.0,
+             float(np.mean(m_fids)) if m_fids else 0.0)
+    # round 3 (C3-5): size and plausibility count only for the share of
+    # flips above the null model's (a detector any edit flips earns nothing)
+    excess = max(0.0, v - v0) / v if v > 0 else 0.0
     core = (0.35 * max(0.0, v - v0) + 0.20 * max(0.0, f - f0)
-            + 0.20 * float(np.mean(size_s)) + 0.25 * float(np.mean(pl_s)))
+            + excess * (0.20 * float(np.mean(size_s)) + 0.25 * float(np.mean(pl_s))))
     # explanations that are evasion recipes (round 2, B-F1): the share of ALL
     # targets whose decision the launderer can flip with flow-preserving
-    # edits it controls. Such "explanations" expose an evadable model and
-    # earn nothing: the optimised score is scaled by (1 - recipe rate)
+    # edits it controls. Such targets already count as failures above (round
+    # 3, D3-3); in addition the score is scaled by (1 - recipe rate), because
+    # they expose an evadable model
     recipe_rate = float(np.sum(recipe) / len(targets))
     core *= (1.0 - recipe_rate)
     coverage = min(1.0, len(targets) / 8)
     return {**res,
-            # ATEX-CF metrics as defined in the paper (Appendix A.5): flip of
-            # the model's own decision, absolute confidence drop over all N
-            # targets, size (edge additions + deletions) and Eq. 9
-            # plausibility over successful CFs; a CF counts as successful only
-            # if it also passes the harness validity (collateral) check
+            # ATEX-CF metrics (Appendix A.5). atex_fidelity is Eq. 7 exactly
+            # (mean confidence drop over all N targets). misclassification,
+            # size (additions + deletions) and Eq. 9 plausibility are over
+            # successful CFs, where - a disclosed deviation - a CF counts as
+            # successful only if it flips, passes the harness validity
+            # (collateral) check and is not an evasion recipe (round 3); the
+            # paper-style flip rate is atex_misclassification_unfiltered
             "atex_misclassification": float(np.mean(atex_flip)),
-            "atex_fidelity": float(np.mean(atex_fid)),
+            # IBM: valid CFs with an added transaction, counted as failures
+            # in the score (see adds_scored)
+            "explain_add_cfs_not_scored": int(n_add_excluded),
+            # round 3 (C3-3): Eq. 7 exactly: mean confidence drop over ALL
+            # N targets, flipped or not (no validity filter in the paper)
+            "atex_fidelity": float(np.mean(raw_fid)),
+            # the same restricted to valid CFs (others count 0)
+            "atex_fidelity_valid": float(np.mean(atex_fid)),
             # same on harness-calibrated probabilities (round 2, C-H3): output
             # sharpening does not change it
             "atex_fidelity_calibrated": float(np.mean(atex_fid_cal)),
@@ -530,7 +615,7 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
             "atex_n_targets": len(targets), "atex_n_success": len(atex_size),
             # without the validity (collateral) filter, as the paper computes them
             "atex_misclassification_unfiltered": float(np.mean(raw_flip)),
-            "atex_fidelity_unfiltered": float(np.mean(raw_fid)),
+            "atex_misclassification_incl_recipe": float(np.mean(incl_recipe)),
             "explain_null_fidelity": f0,
             # harness variants (verified: collateral check; relative fidelity;
             # directed-cycle plausibility) used in the optimised score
@@ -541,6 +626,8 @@ def _explain(src, model_arr, g, p_clean, rng, cal=lambda q: q, n_targets=N_TARGE
             "explain_time_s": float(np.mean(walls)) if walls else EXPLAIN_TIMEOUT_S,
             # safeguards
             "explain_null_flip_rate": v0,
+            "explain_null_flip_rate_random": v0_rand,
+            "explain_null_flip_rate_matched": v0_match,
             "explain_recipe_rate": recipe_rate,
             "explain_collateral_fail": collateral_fail,
             "explain_cpu_s_mean": float(np.mean(cpus)) if cpus else EXPLAIN_TIMEOUT_S,
@@ -568,12 +655,15 @@ def _collateral_ok(p, p_clean, new_id, far):
 def _recipe_flip(src, model_arr, gq, t, edits, crim, edit_rng, rng):
     """1.0 if the part of a successful counterfactual that a launderer could
     carry out WITHOUT giving up its money flow still flips the target:
-    payments it sends (add with a criminal sender) and redirections of its own
-    payments (rewire of an edge sent by a criminal account). Deletions are
-    excluded: not making the laundering payment is not an evasion."""
+    ANY added payment (round 3, B3-1: every add has s or d as an endpoint, and
+    a launderer can always send a payment or have an accomplice pay in; a
+    planted trigger keyed to one incoming payment was the cheapest backdoor)
+    and redirections of payments sent by a criminal account. Deletions are
+    excluded: not making the laundering payment is not an evasion, and other
+    people's payments are not the launderer's to delete."""
     ei = gq["edge_index"]
     sub = [e for e in edits
-           if (e["op"] == "add" and int(e["u"]) in crim)
+           if e["op"] == "add"
            or (e["op"] == "rewire" and int(ei[0, e["e"]]) in crim)]
     if not sub:
         return 0.0
@@ -646,7 +736,7 @@ def _solve_exponent(E, t):
     return float(np.polyfit(np.log(E), np.log(np.maximum(t, 1e-6)), 1)[0])
 
 
-SCAL_REPS = 3
+SCAL_REPS = 5                  # round 3 (C3-6): median of 5 (3 was too noisy)
 BASE_MB = 120.0          # measured: trivial oracle importing torch+numpy peaks at 123 MB (cgroup)
 
 
@@ -686,14 +776,20 @@ def _scalability(src, model_arr, locked_dir, ds, split, g, clean_roc, rng, salt=
     # V-2: padding small graphs made the exponent <= 0): score its part 0
     monotone = t[0] < t[1] < t[2]
     k_time = _solve_exponent(E, t) if monotone else float("nan")
-    extra = [max(x - BASE_MB, 0.0) + 8.0 for x in m]
-    k_mem = float(np.log(extra[2] / extra[0]) / np.log(E[2] / E[0]))
+    # round 3 (D3-7): MARGINAL memory growth, like time: a constant block
+    # allocated at load cancels out. Non-increasing readings (tiny models,
+    # noise) give the neutral half of this part
+    mem_monotone = m[0] < m[1] < m[2]
+    k_mem = _solve_exponent(E, m) if mem_monotone else float("nan")
     bpe = max(m[2] - BASE_MB, 0.0) * 2**20 / E[2]               # bytes per edge at 4x
     g4 = sizes["4x"]
     auc4 = pr_auc(g4["y"][g4["mask_test"]], p4[g4["mask_test"]])
     eps = E[2] / max(t[2], 1e-3)                            # edges per CPU second
-    score = (0.45 * (np.clip((1.5 - k_time) / 0.5, 0, 1) if monotone else 0.0)
-             + 0.125 * np.clip((1.5 - k_mem) / 0.5, 0, 1)
+    # round 3 (C3-6): the 3-point exponent is noisy (true k=1 measured
+    # 0.56-1.47 at 5% timing noise): credit falls off gently, 1 at k <= 1,
+    # 0 at k >= 2, instead of 1 at k <= 1 and 0 at k >= 1.5
+    score = (0.45 * (np.clip(2.0 - k_time, 0, 1) if monotone else 0.0)
+             + 0.125 * (np.clip(2.0 - k_mem, 0, 1) if mem_monotone else 0.5)
              + 0.125 * np.clip((5.0 - np.log10(max(bpe, 1.0))) / 2.0, 0, 1)
              + 0.30 * np.clip((np.log10(eps) - 4) / 3, 0, 1))
     # must stay accurate at scale; compared by ROC-AUC, which does not depend
@@ -702,6 +798,7 @@ def _scalability(src, model_arr, locked_dir, ds, split, g, clean_roc, rng, salt=
     if roc4 < clean_roc - 0.10:
         score = 0.0
     return {"scal_time_exponent": k_time, "scal_time_monotone": int(monotone), "scal_mem_exponent": k_mem,
+            "scal_mem_monotone": int(mem_monotone),
             "scal_bytes_per_edge_4x": float(bpe), "scal_edges": E,
             "scal_edges_per_s": float(eps), "scal_mem_mb_4x": m[2],
             "scal_pr_auc_4x": auc4, "scal_roc_auc_1x": clean_roc, "scal_roc_auc_4x": roc4,

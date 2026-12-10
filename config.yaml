@@ -41,14 +41,17 @@ prompt:
           - del e: remove transaction e, which must touch an account within
             2 hops of s or d (cost 1); the target itself is protected;
           - add u->v: a new transaction with one end s or d and the other
-            within 3 hops (cost 1); the SCORER chooses its amount, time and
-            format from real traffic;
+            within 3 hops (cost 1); the SCORER supplies its values: a real
+            transaction near t's time that fits the accounts' habits. On the
+            optimised (IBM) data a counterfactual containing an add earns no
+            explanation credit (counted as failed);
           - rewire e to v: redirect transaction e (same locality) to an
             account v within 3 hops (cost 2 = one deletion + one addition);
           - total cost at most max_edits (5).
         Flips are re-verified in a separate process; edits that change
         predictions on unrelated far-away transactions are rejected; a
-        random-edit null model using all edit forms is subtracted; fidelity
+        random-edit null model using all edit forms is subtracted (size and
+        plausibility count only for flips above the null rate); fidelity
         is measured on probabilities recalibrated by the scorer (sharpening
         outputs gains nothing). Plausibility rewards small changes to account
         degrees and directed 2-/3-cycles and keeps money flow balanced: each
@@ -63,14 +66,17 @@ prompt:
         size (comments and docstrings are ignored);
       * robust accuracy (15%): PR-AUC retained under launderer attacks
         (receiver rewiring incl. an adaptive attack on your model, mule
-        routing through ordinary accounts, intermediary deletion, funded
-        cover payments), relative to clean PR-AUC;
+        routing through ordinary accounts, intermediary deletion), relative
+        to clean PR-AUC (funded cover payments are reported, not scored);
       * clean accuracy (10%): PR-AUC on unseen later transactions;
       * speed (5%): training and explanation CPU time.
-    The score is scaled down for detectors close to chance.
+    The score is scaled down for detectors close to chance, and explanation
+    and robustness credit grow with detection quality (log of PR lift over
+    the base rate, full at 50x).
     Training is inductive: build_and_train gets a graph of transactions
     before t=0.6 and a validation graph before t=0.8. budget_s is CPU
-    seconds (time.process_time(), all threads); training is killed at
+    seconds (time.process_time()); the scorer runs one compute thread
+    (thread settings may not be changed); training is killed at
     1.25 x budget + 30 s. The scorer sets random seeds; do not reseed.
     Node ids and edge order are randomly permuted on every call, so models
     must be inductive and permutation-equivariant. Keep the four public

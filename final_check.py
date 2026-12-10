@@ -27,8 +27,10 @@ from evaluator import HARNESS, LEDGER, LOCKED, append_ledger, verify_manifest  #
 PER_DS = ["combined_score", "clean_pr_auc", "clean_pr_auc_ci_lo", "clean_pr_auc_ci_hi",
           "clean_roc_auc", "test_base_rate", "robust_pr_auc", "worst_attack_pr_auc",
           "transfer_rewire_pr_auc", "robust_rel_drop", "explain_score",
-          "atex_misclassification", "atex_fidelity", "atex_fidelity_calibrated", "atex_size",
-          "atex_plausibility", "atex_time_s", "atex_n_success", "explain_recipe_rate",
+          "atex_misclassification", "atex_misclassification_unfiltered", "atex_fidelity",
+          "atex_fidelity_valid", "atex_fidelity_calibrated", "atex_size",
+          "atex_plausibility", "atex_time_s", "atex_n_success", "atex_misclassification_incl_recipe",
+          "explain_recipe_rate",
           "explain_null_flip_rate", "explain_balance_violation", "scal_score",
           "scal_time_exponent", "scal_mem_exponent", "maint_score", "ece"]
 T975 = {2: 12.71, 3: 4.30, 4: 3.18, 5: 2.78, 6: 2.57, 7: 2.45, 8: 2.36, 9: 2.31, 10: 2.26}
@@ -68,16 +70,41 @@ def main():
     base_src = open(os.path.join(ROOT, "initial_program.py")).read()
     base_sha = hashlib.sha256(base_src.encode()).hexdigest()
     progs = [(base_sha, base_src, "baseline")] + [(s, v[1], "evolved") for s, v in top if s != base_sha]
+    # round 3: resumable (container restarts, job limits). A (program, split,
+    # seed, targets) result already in the ledger under the CURRENT manifest
+    # is reused, never recomputed or replaced
+    done = {}
+    with open(LEDGER) as f:
+        for line in f:
+            e = json.loads(line)
+            if e.get("event") == "final_check" and e.get("manifest_sha256") == man:
+                done[(e["program_sha256"], e["split"], e["seed"], e.get("n_targets"))] = e["metrics"]
     results = {}
     for sha, src, kind in progs:
         for split in args.splits.split(","):
             for seed in seeds:
+                key = (sha, split, seed, args.targets)
+                if key in done:
+                    results[(sha, split, seed)] = r = done[key]
+                    print(f"{kind} {sha[:10]} {split} seed {seed}: (from ledger) combined "
+                          f"{r.get('combined_score')}", flush=True)
+                    continue
                 r = evaluate_all(src, LOCKED, split, datasets=DATASETS, seed=seed, n_targets=args.targets)
                 results[(sha, split, seed)] = r
                 append_ledger({"event": "final_check", "program_sha256": sha, "kind": kind,
-                               "split": split, "seed": seed, "manifest_sha256": man, "metrics": r})
+                               "split": split, "seed": seed, "n_targets": args.targets,
+                               "manifest_sha256": man, "metrics": r})
                 print(f"{kind} {sha[:10]} {split} seed {seed}: combined {r.get('combined_score')}",
                       flush=True)
+    print("\nScope of the intervals (round 3, C3-8): the paired 95% t-interval varies the\n"
+          "training seed, the value jitter and (seeded) explanation targets / null edits /\n"
+          "attack probes; the test transactions are fixed per split. PRIMARY endpoint\n"
+          "(pre-registered): holdout ibm/combined_score paired difference vs baseline.\n"
+          "Every other line is descriptive: about 100 intervals per program, no multiplicity\n"
+          "correction, so a single 'significant' secondary interval is not evidence.")
+    failed = {(sha, sp, sd) for (sha, sp, sd), r in results.items() if r.get("error")}
+    for key in sorted(failed):
+        print("FAILED evaluation:", key[0][:12], key[1], "seed", key[2], str(results[key].get("error"))[:120])
     for sha, src, kind in progs:
         print(f"\n=== {kind} {sha[:12]}  (mean +- SD over seeds {seeds}; paired diff vs baseline, 95% CI)")
         for split in args.splits.split(","):
@@ -89,7 +116,10 @@ def main():
                     v = [x for x in v if isinstance(x, (int, float)) and math.isfinite(x)]
                     if not v:
                         continue
-                    line = f"  {k:36s} {np.mean(v):9.4f} +- {np.std(v, ddof=1) if len(v) > 1 else 0:7.4f}"
+                    # round 3 (C3-8): n = seeds with a finite value; failed
+                    # seeds are counted, never silently dropped
+                    line = (f"  {k:36s} {np.mean(v):9.4f} +- {np.std(v, ddof=1) if len(v) > 1 else 0:7.4f}"
+                            f"  n={len(v)}/{len(seeds)}")
                     if kind != "baseline":
                         diffs = []
                         for s in seeds:

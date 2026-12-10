@@ -191,10 +191,21 @@ def apply_edits(g, target, edits, rng, kappa=KAPPA):
             cand = cand[:0]                     # too few remote rows: fall back below
     if add_s and len(cand):
         dt = np.abs(ea[cand, 1].astype(np.float64) - float(ea[target, 1]))
-        # the 4k closest in time, one drawn at random per add (ties broken randomly)
-        m = min(len(cand), 4 * len(add_s) + 16)
+        # the 256 + 4k closest in time; per add the habit-matched donor among them
+        m = min(len(cand), 4 * len(add_s) + 256)
         near_t = cand[np.argpartition(dt, m - 1)[:m]] if m < len(cand) else cand
-        donors = [int(x) for x in rng.choice(near_t, size=len(add_s), replace=False)]
+        # round 3 (C3-2): each donor fits the habits of its new endpoints
+        import valuespace as vs
+        avail = near_t.copy()
+        for u_, v_ in zip(add_s, add_d):
+            # strict format match among the time-nearest, else the old
+            # any-row fallback among them (widening the pool to all remote
+            # rows made add times separable, AUC 0.73 on IBM: rejected)
+            dnr = vs.habit_donor(g, avail, u=u_, v=v_, rng=rng, strict=True)
+            if dnr is None:
+                dnr = vs.habit_donor(g, avail, u=u_, v=v_, rng=rng)
+            donors.append(dnr)
+            avail = avail[avail != dnr]
         keep[donors] = False
     new_id = -np.ones(E, dtype=np.int64)
     new_id[keep] = np.arange(keep.sum())
@@ -218,12 +229,14 @@ def apply_edits(g, target, edits, rng, kappa=KAPPA):
     return h, touched, new_id
 
 
-def random_local_edits(g, target, size, rng):
+def random_local_edits(g, target, size, rng, allow_add=True):
     """Null model: random local edits of total cost `size`, drawn from EVERY
     edit form a candidate may use (round 2, B-F1: the old null model never
     proposed reverse payments d->s or rewires, so an explainer keyed to those
     forms escaped it): delete, add s->v, add v->d, add d->s, add v->s, add d->v,
-    rewire (cost 2)."""
+    rewire (cost 2). allow_add=False (IBM, where add counterfactuals are not
+    scored, round 3): delete and rewire only, so a model that learns to ignore
+    harness-added rows cannot lower the null rate."""
     from graphops import node_hops
     ei = g["edge_index"]
     s, d = int(ei[0, target]), int(ei[1, target])
@@ -236,7 +249,7 @@ def random_local_edits(g, target, size, rng):
     for _ in range(4 * size + 4):
         if cost >= size:
             break
-        kind = rng.integers(7)
+        kind = rng.integers(7) if allow_add else rng.integers(2)
         if kind == 0 and len(local):
             e = int(rng.choice(local))
             if e not in used:
@@ -253,10 +266,79 @@ def random_local_edits(g, target, size, rng):
             if u == w:
                 continue
             edits.append({"op": "add", "u": int(u), "v": int(w)}); cost += 1
+    if not edits and not allow_add:
+        return [{"op": "del", "e": int(rng.choice(local))}] if len(local) else []
     if not edits:
         v = int(rng.choice(near2)) if len(near2) else (d if d != s else None)
         edits = [{"op": "add", "u": s, "v": v}] if v is not None and v != s else []
     return edits
+
+
+def matched_null_edits(g, target, edits, rng):
+    """Round 3 (B3-1): a null model MATCHED to the proposal. Each proposed edit
+    is replaced by a random edit of the same form whose edited transaction
+    lies at the same hop distance from the target's accounts AND in the same
+    time-proximity quartile (|t_e - t_target| among local transactions), and
+    whose new endpoint lies at the same hop distance as the proposed one. An
+    explainer that exploits a planted trigger keyed to coarse properties
+    (time window, distance, counts) is then matched by the null and gains
+    nothing; a genuinely influential edit is not reproduced by a random one.
+    Returns a list of edits (possibly shorter if no match exists)."""
+    from graphops import node_hops
+    ei, ea = g["edge_index"], g["edge_attr"]
+    s, d = int(ei[0, target]), int(ei[1, target])
+    n = int(g["num_nodes"])
+    dist = np.full(n, 99, dtype=np.int64)
+    for k in range(ADD_HOPS, -1, -1):
+        dist[node_hops(g, [s, d], k)] = k
+    edist = np.minimum(dist[ei[0]], dist[ei[1]])
+    local = np.flatnonzero(edist <= DEL_HOPS)
+    local = local[local != target]
+    dt = np.abs(ea[local, 1].astype(np.float64) - float(ea[target, 1]))
+    q = np.quantile(dt, [0.25, 0.5, 0.75]) if len(dt) else np.zeros(3)
+    tq = np.full(ei.shape[1], -1, dtype=np.int64)
+    tq[local] = np.searchsorted(q, dt, side="right")
+
+    def same_edge(e, used):
+        c = local[(edist[local] == edist[e]) & (tq[local] == tq[e])]
+        c = c[~np.isin(c, list(used))] if used else c
+        return int(rng.choice(c)) if len(c) else None
+
+    def same_node(a, exclude):
+        c = np.flatnonzero(dist == dist[a])
+        c = c[~np.isin(c, list(exclude))]
+        return int(rng.choice(c)) if len(c) else None
+
+    out, used = [], set()
+    for ed in edits or []:
+        try:
+            if ed["op"] in ("del", "rewire"):
+                e = int(ed["e"])
+                if not (0 <= e < ei.shape[1]) or tq[e] < 0:
+                    continue
+                e2 = same_edge(e, used)
+                if e2 is None:
+                    continue
+                used.add(e2)
+                if ed["op"] == "del":
+                    out.append({"op": "del", "e": e2})
+                else:
+                    v2 = same_node(int(ed["v"]), {int(ei[0, e2]), int(ei[1, e2])})
+                    if v2 is not None:
+                        out.append({"op": "rewire", "e": e2, "v": v2})
+            elif ed["op"] == "add":
+                u, v = int(ed["u"]), int(ed["v"])
+                if u in (s, d):
+                    w = same_node(v, {u, s, d})
+                    if w is not None:
+                        out.append({"op": "add", "u": u, "v": w})
+                elif v in (s, d):
+                    w = same_node(u, {v, s, d})
+                    if w is not None:
+                        out.append({"op": "add", "u": w, "v": v})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
 
 
 def cluster_bootstrap_ci(y, p, clusters, n_boot=300, seed=0):

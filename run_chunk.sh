@@ -18,6 +18,16 @@ source /home/claude/venv/bin/activate
 if [ -e locked/HALT ]; then echo "run halted: $(cat locked/HALT)" | tee -a run_log.txt; exit 3; fi
 # the sandbox image lives in tmpfs and is lost on a container restart:
 # rebuild it; build_runtime.py refuses unless it reproduces the sealed digest
+# round 3 (A-I3): the root-run steps before the full audit execute only
+# files whose hashes match the sealed manifest
+python -I - <<'PYEOF' || { echo "pre-audit hash check FAILED $(date -Is)" >> run_log.txt; exit 3; }
+import hashlib, json, sys
+man = json.load(open("locked/manifest.json"))["files"]
+for f in ("build_runtime.py", "harness/runtime_image.py", "harness/sandbox.py", "harness/protocol.py",
+          "harness/sbinit.c", "audit.py", "evaluator.py"):
+    if hashlib.sha256(open(f, "rb").read()).hexdigest() != man.get(f):
+        sys.exit(f"{f} does not match the seal")
+PYEOF
 if ! mountpoint -q /var/lib/evo_runtime; then
   echo "runtime image missing (container restart?): rebuilding $(date -Is)" >> run_log.txt
   python build_runtime.py >> run_log.txt 2>&1 || { echo "runtime rebuild FAILED" >> run_log.txt; exit 3; }
@@ -38,5 +48,8 @@ echo "chunk start $(date -Is) iterations=$ITER resume=${LAST:-none}" >> run_log.
 RC=0
 timeout 6900 openevolve-run "${ARGS[@]}" >> run_log.txt 2>&1 || RC=$?
 python -c "import sys; sys.path.insert(0,'harness'); import sandbox; sandbox.sweep_stale()" || true
+# round 3 (D3-5): an integrity HALT inside an OpenEvolve worker kills only
+# that worker; the chunk must still report it
+if [ -e locked/HALT ]; then RC=70; echo "HALT: $(cat locked/HALT)" >> run_log.txt; fi
 echo "chunk end $(date -Is) exit=$RC" >> run_log.txt
 exit $RC

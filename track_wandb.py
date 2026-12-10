@@ -27,6 +27,10 @@ def main():
     ap.add_argument("--project", default="robust-aml-gnn")
     ap.add_argument("--online", action="store_true")
     args = ap.parse_args()
+    # round 3 (D3-8): mirror only a ledger that passes the full audit
+    # (HMAC chain, head pointer, manifest)
+    if subprocess.run([sys.executable, os.path.join(ROOT, "audit.py")]).returncode != 0:
+        sys.exit("audit failed: refusing to mirror the ledger")
     commit = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"],
                             capture_output=True, text=True).stdout.strip()
     run = wandb.init(project=args.project, dir=ROOT,
@@ -39,9 +43,13 @@ def main():
             ev = e.get("event")
             if ev == "final_check":                       # mirror holdout / seed results
                 m = e.get("metrics", {})
-                pre = f"final/{e.get('kind')}/{e.get('split')}/"
-                run.log({pre + k: v for k, v in m.items()
-                         if isinstance(v, (int, float)) and not isinstance(v, bool)}, step=step)
+                sha = str(e.get("program_sha256", "?"))[:12]
+                pre = f"final/{e.get('kind')}/{sha}/{e.get('split')}/seed{e.get('seed')}/"
+                nums = {pre + k: v for k, v in m.items()
+                        if isinstance(v, (int, float)) and not isinstance(v, bool)}
+                nums.update({"final/program_sha256": e.get("program_sha256"),
+                             "final/seed": e.get("seed"), "final/split": e.get("split")})
+                run.log(nums, step=step)
                 step += 1
                 continue
             if ev or "source" not in e:                   # seal / halt / unreadable program

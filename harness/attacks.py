@@ -129,22 +129,71 @@ def mule_insert(g, rng, surrogate=None):
     ok = (deg >= 2) & (deg <= 50)
     ok[criminal_accounts(g)] = False
     pool = np.flatnonzero(ok)
-    mules = rng.choice(pool, size=len(chosen), replace=False)
+    # round 3 (C3-2): hop 2 (mule -> receiver) copies the laundering row's
+    # format/currency. Each mule is the SENDER OF A RANDOM REAL PAYMENT with
+    # those columns from an ordinary account, i.e. drawn in proportion to how
+    # often ordinary accounts send in that style (a uniform draw over accounts
+    # favoured rarely-active ones: degree was separable, AUC 0.76). Falls
+    # back to any ordinary account if none is left.
+    # Round 3 (insertion check, mule sender share AUC 0.79-0.84): picking the
+    # mule BY one of its payments r and then ADDING hop 2 size-biases the
+    # mule's habits (its same-format share becomes n_key/n instead of a real
+    # payment's (n_key-1)/(n-1), and its out-degree grows by one). Hop 2
+    # therefore REPLACES that payment r: r is removed, so the mule's other
+    # payments are exactly those of a real ordinary sender of a row like r.
+    # r is taken outside the test period, so no scored edge is removed
+    ea = g["edge_attr"]
+    sent_ok = ok[ei[0]] & ~g["mask_test"]
+    mules, taken, removed = [], set(), []
+    for e in chosen:
+        rows = np.flatnonzero(sent_ok & np.all(ea[:, 2:] == ea[e, 2:], axis=1))
+        snd = ei[0, rows]
+        keep_r = (snd != ei[0, e]) & (snd != ei[1, e]) & ~np.isin(snd, np.fromiter(taken, np.int64, len(taken)))
+        if keep_r.any():
+            r = int(rows[keep_r][int(rng.integers(0, int(keep_r.sum())))])
+            m = int(ei[0, r])
+            removed.append(r)
+        else:
+            cand = np.setdiff1d(pool, np.fromiter(taken, np.int64, len(taken)))
+            m = int(rng.choice(cand[(cand != ei[0, e]) & (cand != ei[1, e])]))
+        mules.append(m); taken.add(m)
+    mules = np.array(mules, dtype=np.int64)
     dst = h["edge_index"][1, chosen].copy()
     assert not np.any((mules == dst) | (mules == ei[0, chosen]))   # mules are never criminal
     h["edge_index"][1, chosen] = mules                     # first hop keeps the edge id
     hop2 = h["edge_attr"][chosen].copy()                     # same format/currency columns
     # the mule forwards the money minus a 0.5-3% fee (balance kept up to the
-    # fee), a short random time later; values on the data support
+    # fee) or, see below, the exact amount, a short random time later;
+    # values on the data support
     raw = vs.raw_amount(g, hop2[:, 0]) * rng.uniform(0.97, 0.995, size=len(chosen))
-    hop2[:, 0] = vs.amount_feature(g, raw)
+    # round 3: laundering amounts recur (IBM dev: 21% of test laundering rows
+    # share their exact amount with another row; forwarded fee-less). With
+    # that probability the mule forwards the exact amount (balance kept
+    # exactly), so hop-2 amounts repeat like real laundering amounts
+    _, inv, cnt = np.unique(g["edge_attr"][:, 0], return_inverse=True, return_counts=True)
+    q = float(np.mean(cnt[inv][elig] > 1)) if len(elig) else 0.0
+    exact = rng.random(len(chosen)) < q
+    hop2[:, 0] = np.where(exact, hop2[:, 0], vs.amount_feature(g, raw))
     hop2[:, 1] = vs.snap_time(g, hop2[:, 1] + rng.uniform(0.001, 0.03, size=len(chosen)))
     h["edge_index"] = np.concatenate([h["edge_index"], np.stack([mules, dst])], 1)
     h["edge_attr"] = np.concatenate([h["edge_attr"], hop2.astype(np.float32)], 0)
-    idx_a, idx_b = _identity(g)
-    idx_b = idx_b.copy()
-    idx_b[chosen] = E + np.arange(len(chosen))              # flow score = mean of both hops
+    keep = np.ones(h["edge_index"].shape[1], dtype=bool)
+    keep[removed] = False
+    new_id = np.cumsum(keep) - 1
+    h["edge_index"], h["edge_attr"] = h["edge_index"][:, keep], h["edge_attr"][keep]
+    idx_a = new_id[:E].copy()
+    idx_b = idx_a.copy()
+    idx_b[chosen] = new_id[E + np.arange(len(chosen))]     # flow score = mean of both hops
+    # removed rows are outside the test period (never scored); point them at
+    # a valid row, equal in both maps
+    idx_a[removed] = idx_b[removed] = new_id[E]
+    assert (idx_a >= 0).all() and not g["mask_test"][removed].any()
     return h, idx_a, idx_b
+
+
+def mule_hop2_rows(idx_a, idx_b):
+    """Row ids of the inserted hop-2 payments in mule_insert's graph."""
+    return np.unique(idx_b[idx_a != idx_b])
 
 
 def node_bypass(g, rng, surrogate=None):
@@ -201,11 +250,15 @@ def camouflage(g, rng, surrogate=None, per_edge=3):
     reproduce. The cover and funding payments are therefore REAL licit
     transactions of the same period, transplanted: a cover payment u -> d
     (time within +-0.02 of the laundering edge) becomes s -> d; a funding
-    payment f -> w (shortly before it, amount within x0.8-1.25 of the cover
-    payment when possible) becomes f -> s. Every value row is a real one,
-    unchanged, so no value or repeat statistic differs; edge count and order
-    are unchanged. The licit senders/receivers u and w lose that payment
-    (a disclosed side effect on licit accounts only)."""
+    payment f -> w (shortly before it, among the amounts closest to the cover
+    payment's) becomes f -> s. Both are chosen to fit s's own payment habits
+    (format, currency, amount; valuespace.habit_donor, round 3 C3-2). Every value row is a real one,
+    unchanged, so no value or repeat statistic differs. Each moved row
+    replaces the past (non-test) row of s whose habit it copied (see below),
+    so s's edge count is unchanged; the graph loses those past rows (index
+    maps returned). The licit senders/receivers u and w lose that payment
+    (a disclosed side effect on licit accounts only), and s's flow balance
+    holds only approximately (the removed past amounts differ)."""
     ei = g["edge_index"]
     elig, k = _eligible(g), _budget(g)
     chosen = rng.choice(elig, size=min(k, len(elig)), replace=False)
@@ -218,37 +271,52 @@ def camouflage(g, rng, surrogate=None, per_edge=3):
     licit = np.flatnonzero((g["y"] == 0) & g["mask_test"] & ~crim[ei[0]] & ~crim[ei[1]])
     lt = ea[licit, 1].astype(np.float64)
     order = np.argsort(lt); licit, lt = licit[order], lt[order]
-    amt = vs.raw_amount(g, ea[licit, 0])
     used = np.zeros(ei.shape[1], bool)
+    removed = np.zeros(ei.shape[1], bool)
     new_ei = h["edge_index"]
+    past = ~g["mask_test"]
 
+    # Round 3 (insertion check: funding rows separable, joint AUC 0.68-0.76
+    # with every single column ~0.5): copying the format of one of s's own
+    # rows and then ADDING a row size-biases s's habits (that format's share
+    # becomes n_k/n instead of a real row's (n_k-1)/(n-1); same diagnosis as
+    # the mule). Each transplanted row therefore REPLACES the reference row of
+    # s it copied: a past (non-test, never scored) row of s on the same side
+    # is removed. Pairs for which s has no such past row are skipped.
     def pick(lo, hi, s, side, target=None):
         i0, i1 = np.searchsorted(lt, lo), np.searchsorted(lt, hi, side="right")
         idx = np.arange(i0, i1)
         idx = idx[~used[licit[idx]] & (ei[0, licit[idx]] != s) & (ei[1, licit[idx]] != s)]
-        if len(idx) == 0:
-            return None
-        if target is not None:
-            w = idx[(amt[idx] >= 0.8 * target) & (amt[idx] <= 1.25 * target)]
-            if len(w):
-                idx = w
-            else:
-                idx = idx[[int(np.argmin(np.abs(np.log(amt[idx] + 1) - np.log(target + 1))))]]
-        e = int(licit[idx[int(rng.integers(0, len(idx)))]])
-        used[e] = True
-        return e
+        ref = np.flatnonzero((ei[side] == s) & past & ~removed)
+        if len(idx) == 0 or len(ref) == 0:
+            return None, None
+        # the moved row must fit s's own habits (format, currency, amount):
+        # cover = s's outgoing style, funding = s's incoming style with an
+        # amount near the cover payment's (balance)
+        tz = None if target is None else float(vs.amount_feature(g, [target])[0])
+        return vs.habit_donor(g, licit[idx], u=s if side == 0 else None, v=s if side == 1 else None,
+                              rng=rng, target_z=tz, ref_rows=ref, return_ref=True,
+                              strict=True)
 
     for e in chosen:
         s, t = int(ei[0, e]), float(ea[e, 1])
         for _ in range(per_edge):
-            c = pick(t - 0.02, t + 0.02, s, 0)
-            if c is None:
+            c, rc = pick(t - 0.02, t + 0.02, s, 0)
+            if c is None:                         # no habit-matching payment: skip
                 break
-            f = pick(t - 0.03, t, s, 1, target=float(vs.raw_amount(g, ea[[c], 0])[0]))
+            used[c] = True; removed[rc] = True
             new_ei[0, c] = s                      # cover: s pays the real receiver
+            f, rf = pick(t - 0.03, t, s, 1, target=float(vs.raw_amount(g, ea[[c], 0])[0]))
             if f is not None:
+                used[f] = True; removed[rf] = True
                 new_ei[1, f] = s                  # funding: a real payer pays s
-    return (h, *_identity(g))
+    keep = ~removed
+    new_id = np.cumsum(keep) - 1
+    h["edge_index"], h["edge_attr"] = h["edge_index"][:, keep], h["edge_attr"][keep]
+    idx = new_id.copy()
+    idx[removed] = -1        # removed past rows: never scored (outside mask_test)
+    assert not np.any(removed & g["mask_test"]) and not np.any(removed & used)
+    return h, idx, idx.copy()
 
 
 PRECOMPUTED = {
@@ -259,3 +327,6 @@ PRECOMPUTED = {
     "camouflage": camouflage,
 }
 PAPER1 = ("rewire_random", "rewire_search", "rewire_adaptive")
+# round 3 (owner decision): reported but not in robust_score (see
+# evaluate_core: camouflage rows stay partly recognisable relationally)
+REPORTED_ONLY = ("camouflage",)

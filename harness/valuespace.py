@@ -174,3 +174,79 @@ def jitter(g, salt: int):
     rows[:, 1] = snap_time(g, ea[:, 1].astype(np.float64) + dt)
     out["edge_attr"] = rows
     return out
+
+
+def habit_donor(g, cand, u=None, v=None, rng=None, k=3, target_z=None, ref_rows=None,
+                return_ref=False, strict=False):
+    """Round 3 (C3-2): a real row transplanted to u -> v must fit the habits
+    of its NEW endpoints, or a model can spot it relationally (IBM accounts
+    use few payment formats/currencies; moved rows were separable with AUC
+    0.85-0.97). A reference row r is drawn from u's own outgoing rows (or,
+    for a new receiver only, from v's incoming rows); the donor is drawn
+    among candidates with exactly r's non-amount, non-time columns (format,
+    currency), preferring, when both ends are new, columns v also receives;
+    among those, one of the k closest in amount to r (or to target_z, an
+    amount feature the donor should match, e.g. for balance). Falls back to any
+    candidate when no column match exists. Returns a row id or None.
+
+    ref_rows: restrict the reference row to these rows; return_ref: return
+    (donor, reference row) -- camouflage REPLACES the reference row with the
+    donor (round 3: copying an account's habit and then adding a row makes
+    that habit more concentrated than in any real row; see attacks.py).
+    strict: no candidate with the reference row's columns -> no donor (None)
+    instead of the any-candidate fallback (round 3: on IBM 23-26% of
+    camouflage rows took the fallback and were separable on format share)."""
+    cand = np.asarray(cand, dtype=np.int64)
+    if len(cand) == 0:
+        return (None, None) if return_ref else None
+    ei, ea = g["edge_index"], g["edge_attr"]
+    if ref_rows is not None:
+        ref = np.asarray(ref_rows, dtype=np.int64)
+    else:
+        ref = np.flatnonzero(ei[0] == u) if u is not None else np.zeros(0, np.int64)
+        if len(ref) == 0 and v is not None:
+            ref = np.flatnonzero(ei[1] == v)
+    if len(ref) == 0:
+        if return_ref:
+            return None, None
+        return int(rng.choice(cand))
+    r = int(rng.choice(ref))
+    m = np.all(ea[cand, 2:] == ea[r, 2:], axis=1)
+    if strict and not m.any():
+        return (None, r) if return_ref else None
+    pool = cand[m] if m.any() else cand
+    if u is not None and v is not None:
+        vin = np.flatnonzero(ei[1] == v)
+        if len(vin):
+            keys = np.unique(ea[vin, 2:], axis=0)
+            m2 = (ea[pool, 2:][:, None, :] == keys[None]).all(2).any(1)
+            if m2.any():
+                pool = pool[m2]
+    z0 = float(ea[r, 0]) if target_z is None else float(target_z)
+    d = np.abs(ea[pool, 0].astype(np.float64) - z0)
+    near = np.argsort(d, kind="stable")[:k]
+    donor = int(pool[near[int(rng.integers(0, len(near)))]])
+    return (donor, r) if return_ref else donor
+
+
+def relational_features(h, rows):
+    """How well each row fits its own sender's and receiver's habits (share
+    of the account's other rows with the same format / currency, amount
+    distance from the account's mean, account degree). Used by prepare.py's
+    insertion check (round 3, C3-2; after reviewer C's rel_feats)."""
+    ei, ea = h["edge_index"], h["edge_attr"]
+    n = int(h["num_nodes"])
+    key = np.unique(ea[:, 2:], axis=0, return_inverse=True)[1].reshape(-1).astype(np.int64)
+    out = []
+    for side in (0, 1):
+        acc = ei[side].astype(np.int64)
+        tot = np.bincount(acc, minlength=n).astype(float)
+        _, inv, c = np.unique(acc * (key.max() + 1) + key, return_inverse=True, return_counts=True)
+        same = (c[inv] - 1) / np.maximum(tot[acc] - 1, 1)
+        mean_amt = np.bincount(acc, weights=ea[:, 0], minlength=n) / np.maximum(tot, 1)
+        out += [same[rows], np.abs(ea[rows, 0] - mean_amt[acc[rows]]), np.log1p(tot[acc[rows]])]
+        if ea.shape[1] >= 10:                 # IBM: payment format and currency separately
+            for k2 in (ea[:, 2:9].argmax(1).astype(np.int64), (ea[:, 9] > 0).astype(np.int64)):
+                _, inv2, c2 = np.unique(acc * 8 + k2, return_inverse=True, return_counts=True)
+                out.append(((c2[inv2] - 1) / np.maximum(tot[acc] - 1, 1))[rows])
+    return np.column_stack(out)
