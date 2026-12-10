@@ -46,7 +46,7 @@ if [ -n "$LAST" ]; then
 fi
 echo "chunk start $(date -Is) iterations=$ITER resume=${LAST:-none}" >> run_log.txt
 RC=0
-timeout 6900 openevolve-run "${ARGS[@]}" >> run_log.txt 2>&1 || RC=$?
+timeout 6900 python evo_run.py "${ARGS[@]}" >> run_log.txt 2>&1 || RC=$?
 python -c "import sys; sys.path.insert(0,'harness'); import sandbox; sandbox.sweep_stale()" || true
 # round 3 (D3-5): an integrity HALT inside an OpenEvolve worker kills only
 # that worker; the chunk must still report it

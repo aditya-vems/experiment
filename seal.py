@@ -23,7 +23,7 @@ TRUSTED = sorted(glob.glob("harness/*.py", root_dir=ROOT)) + [
       for s in ("dev", "holdout", "dev_scale2x", "dev_scale4x", "holdout_scale2x", "holdout_scale4x")],
     *[f"locked/attacks_{d}_{s}.npz" for d in ("syn", "ibm") for s in ("dev", "holdout")],
     "locked/prepare_report.json",
-    "config.yaml", "run_chunk.sh", "initial_program.py", "setup_env.sh", "build_runtime.py",
+    "config.yaml", "run_chunk.sh", "evo_run.py", "initial_program.py", "setup_env.sh", "build_runtime.py",
     "harness/sbinit.c", "/var/lib/evo_sbinit",
 ]
 
